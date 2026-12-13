@@ -10145,3 +10145,80 @@ test('without HEVC encoding a spatial photo falls back to a 2D photo and says so
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toBe('IMG_SPATIAL_frame.jpg');
 });
+
+test('film preset changes photo pixels without altering the frame border and persists across reload', async ({ page }) => {
+  await uploadJpegs(page, 1);
+
+  const presetSelect = page.locator('#filmPresetSelect');
+  const strengthRow = page.locator('#filmStrengthRow');
+  const strengthRange = page.locator('#filmStrengthRange');
+
+  await expect(presetSelect).toHaveValue('off');
+  await expect(strengthRow).toBeHidden();
+
+  const sampleCanvasPixels = () => page.evaluate(() => {
+    const canvas = document.getElementById('livePreviewCanvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const w = canvas.width;
+    const h = canvas.height;
+    const border = Array.from(ctx.getImageData(Math.max(1, Math.floor(w * 0.015)), Math.max(1, Math.floor(h * 0.015)), 1, 1).data);
+    const photo = Array.from(ctx.getImageData(Math.floor(w * 0.5), Math.floor(h * 0.42), 1, 1).data);
+    return { border, photo, w, h };
+  });
+
+  const before = await sampleCanvasPixels();
+
+  await presetSelect.selectOption('pro400h');
+  await expect(strengthRow).toBeVisible();
+  await expect(strengthRange).toHaveValue('100');
+
+  let afterPro400h = null;
+  await expect.poll(async () => {
+    afterPro400h = await sampleCanvasPixels();
+    const diff = Math.max(
+      Math.abs(afterPro400h.photo[0] - before.photo[0]),
+      Math.abs(afterPro400h.photo[1] - before.photo[1]),
+      Math.abs(afterPro400h.photo[2] - before.photo[2]),
+    );
+    return diff;
+  }).toBeGreaterThan(8);
+
+  // Frame border pixels must stay untouched
+  for (let ch = 0; ch < 3; ch += 1) {
+    expect(Math.abs(afterPro400h.border[ch] - before.border[ch])).toBeLessThanOrEqual(1);
+  }
+
+  // Blur background must pick up the film look as well
+  await page.locator('label[for="bg-blur"]').click();
+  await presetSelect.selectOption('off');
+  await expect(strengthRow).toBeHidden();
+  await page.waitForTimeout(150);
+  const blurOff = await sampleCanvasPixels();
+
+  await presetSelect.selectOption('classic-neg');
+  await expect(strengthRow).toBeVisible();
+  await expect.poll(async () => {
+    const blurOn = await sampleCanvasPixels();
+    return Math.max(
+      Math.abs(blurOn.border[0] - blurOff.border[0]),
+      Math.abs(blurOn.border[1] - blurOff.border[1]),
+      Math.abs(blurOn.border[2] - blurOff.border[2]),
+    );
+  }).toBeGreaterThan(4);
+
+  // Strength and preset survive reload
+  await page.locator('label[for="bg-color"]').click();
+  await strengthRange.fill('65');
+  await strengthRange.dispatchEvent('input');
+  await expect(page.locator('#filmStrengthVal')).toHaveText('65%');
+
+  const axeResults = await new AxeBuilder({ page }).include('#settingsPanel').analyze();
+  expect(axeResults.violations.filter(v => ['critical', 'serious'].includes(v.impact)).map(v => v.id)).toEqual([]);
+
+  await page.reload();
+  await expect(presetSelect).toHaveValue('classic-neg');
+  await expect(strengthRow).toBeVisible();
+  await expect(strengthRange).toHaveValue('65');
+  await expect(page.locator('#filmStrengthVal')).toHaveText('65%');
+});
+
