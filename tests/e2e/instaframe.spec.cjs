@@ -10221,4 +10221,3 @@ test('film preset changes photo pixels without altering the frame border and per
   await expect(strengthRange).toHaveValue('65');
   await expect(page.locator('#filmStrengthVal')).toHaveText('65%');
 });
-
