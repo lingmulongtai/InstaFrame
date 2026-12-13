@@ -13,6 +13,9 @@ const state = {
     blurRadius:          20,
     blurStyle:           'normal',  // 'normal' | 'grayscale' | 'sepia' | 'saturate'
     blurBrightness:      80,
+    // ── Film look ────────────────────────────────────────────────
+    filmPreset:          'off',     // 'off' | 'pro400h' | 'superia' | 'classic-neg' | 'c200'
+    filmStrength:        100,       // 0–100
     thicknessScale:      1.0,
     imageOffsetY:        0,
     fontFamily:          'Inter',
@@ -1278,6 +1281,10 @@ async function _renderStereoEyes(item, { maxPreviewPx = null, signal = null } = 
     if (left) { left.width = 0; left.height = 0; }
     throw error;
   } finally {
+    if (typeof FilmLook !== 'undefined') {
+      FilmLook.invalidateSource(sources.left);
+      FilmLook.invalidateSource(sources.right);
+    }
     sources.left.removeAttribute('src');
     sources.right.removeAttribute('src');
   }
@@ -2227,10 +2234,14 @@ function _cancelQueuedVideoThumbnail(item) {
 }
 
 function _videoThumbnailOverlayKey(settings = state.settings) {
-  const { frameBackground, watermarkAsset, watermarkPosition, watermarkSize, watermarkOpacity, watermarkTint, watermarkColor } = settings;
+  const {
+    frameBackground, filmPreset, filmStrength,
+    watermarkAsset, watermarkPosition, watermarkSize, watermarkOpacity, watermarkTint, watermarkColor,
+  } = settings;
   const frameless = frameBackground === 'none';
-  if (!watermarkAsset) return String(frameless);
-  return [frameless, _watermarkAssetRevision, watermarkPosition, watermarkSize, watermarkOpacity, watermarkTint, watermarkColor].join('|');
+  const filmKey = `${filmPreset || 'off'}:${filmStrength ?? 100}`;
+  if (!watermarkAsset) return `${frameless}|${filmKey}`;
+  return [frameless, filmKey, _watermarkAssetRevision, watermarkPosition, watermarkSize, watermarkOpacity, watermarkTint, watermarkColor].join('|');
 }
 
 function _drawVideoThumbnail(canvas, source) {
@@ -2983,6 +2994,7 @@ async function generateItem(item, onExternalProgress = null, parentSignal = null
       if (onExternalProgress) onExternalProgress(1);
     }
   } finally {
+    if (decodedPhoto && typeof FilmLook !== 'undefined') FilmLook.invalidateSource(decodedPhoto);
     decodedPhoto?.removeAttribute?.('src');
     parentSignal?.removeEventListener('abort', abortFromParent);
     if (item.exportRunToken === runToken) {
@@ -3720,6 +3732,21 @@ function restoreSettings() {
     const v = document.getElementById('blurBrightnessVal');
     if (v) v.textContent = saved.blurBrightness + '%';
   }
+  // Film preset and strength
+  if (saved.filmPreset != null) {
+    const preset = typeof FilmLook !== 'undefined' ? FilmLook.normalizePresetId(saved.filmPreset) : 'off';
+    const el = document.getElementById('filmPresetSelect');
+    if (el) el.value = preset;
+    const strengthRow = document.getElementById('filmStrengthRow');
+    if (strengthRow) strengthRow.classList.toggle('is-hidden', preset === 'off');
+  }
+  if (saved.filmStrength != null) {
+    const strength = typeof FilmLook !== 'undefined' ? FilmLook.normalizeStrength(saved.filmStrength) : 100;
+    const el = document.getElementById('filmStrengthRange');
+    if (el) el.value = strength;
+    const v = document.getElementById('filmStrengthVal');
+    if (v) v.textContent = strength + '%';
+  }
 
   // Location icon style
   if (saved.locationIconStyle) {
@@ -3890,6 +3917,18 @@ function applySettings(options = {}) {
     state.settings.blurStyle      = document.getElementById('blurStyleSelect')?.value || 'normal';
     state.settings.blurBrightness = parseInt(document.getElementById('blurBrightnessRange')?.value || '80', 10);
   }
+
+  // Film preset and strength
+  const filmPresetRaw = document.getElementById('filmPresetSelect')?.value || 'off';
+  state.settings.filmPreset = typeof FilmLook !== 'undefined'
+    ? FilmLook.normalizePresetId(filmPresetRaw)
+    : 'off';
+  const filmStrengthRaw = document.getElementById('filmStrengthRange')?.value ?? '100';
+  state.settings.filmStrength = typeof FilmLook !== 'undefined'
+    ? FilmLook.normalizeStrength(filmStrengthRaw)
+    : 100;
+  const filmStrengthRow = document.getElementById('filmStrengthRow');
+  if (filmStrengthRow) filmStrengthRow.classList.toggle('is-hidden', state.settings.filmPreset === 'off');
 
   state.settings.thicknessScale   = parseFloat(document.getElementById('thicknessRange').value);
   state.settings.imageOffsetY     = parseFloat(document.getElementById('imageOffsetRange').value);
@@ -4073,6 +4112,15 @@ function _syncDomWithStateSettings() {
   setText('blurBrightnessVal', (s.blurBrightness ?? 80) + '%');
   const blurStyleEl = document.getElementById('blurStyleSelect');
   if (blurStyleEl) blurStyleEl.value = s.blurStyle || 'normal';
+
+  const filmPreset = typeof FilmLook !== 'undefined' ? FilmLook.normalizePresetId(s.filmPreset) : 'off';
+  const filmStrength = typeof FilmLook !== 'undefined' ? FilmLook.normalizeStrength(s.filmStrength) : 100;
+  const filmPresetEl = document.getElementById('filmPresetSelect');
+  if (filmPresetEl) filmPresetEl.value = filmPreset;
+  setVal('filmStrengthRange', filmStrength);
+  setText('filmStrengthVal', filmStrength + '%');
+  const filmStrengthRow = document.getElementById('filmStrengthRow');
+  if (filmStrengthRow) filmStrengthRow.classList.toggle('is-hidden', filmPreset === 'off');
 
   // Location icon
   _syncLocationIconPicker(s.locationIconStyle);
@@ -5169,6 +5217,7 @@ function _previewSettingsHash() {
   const s = state.settings;
   return ['stable-layout-v2',
     s.frameColor, s.frameBackground, s.blurRadius, s.blurStyle, s.blurBrightness,
+    s.filmPreset, s.filmStrength,
     s.thicknessScale, s.imageOffsetY, s.fontFamily,
     s.shotOnFontScale, s.exifFontScale, s.lineGapScale, s.textOffsetY,
     ...TEXT_STYLE_SETTING_IDS.map(id => !!s[id]), s.textColorMode, s.textColor,
@@ -5188,10 +5237,16 @@ function _releaseDecodedImageSource(image, objectUrl = null) {
 function _invalidateItemCache(itemId) {
   _imgLoadEntries.get(itemId)?.controller.abort();
   _imgLoadEntries.delete(itemId);
-  _releaseDecodedImageSource(_transientPreviewImages.get(itemId));
+  const transientImg = _transientPreviewImages.get(itemId);
+  if (transientImg && typeof FilmLook !== 'undefined') FilmLook.invalidateSource(transientImg);
+  _releaseDecodedImageSource(transientImg);
   _transientPreviewImages.delete(itemId);
   const e = _imgCache.get(itemId);
-  if (e) { _releaseDecodedImageSource(e.img, e.objUrl); _imgCache.delete(itemId); }
+  if (e) {
+    if (typeof FilmLook !== 'undefined') FilmLook.invalidateSource(e.img);
+    _releaseDecodedImageSource(e.img, e.objUrl);
+    _imgCache.delete(itemId);
+  }
   _imgFailed.delete(itemId);
   for (const k of [..._frameCache.keys()]) {
     if (k.startsWith(`${itemId}|`)) {
@@ -7401,6 +7456,11 @@ function setupSettingsListeners() {
   const blurStyleEl = document.getElementById('blurStyleSelect');
   if (blurStyleEl) blurStyleEl.addEventListener('change', applySettings);
 
+  // Film preset selector and strength slider
+  const filmPresetEl = document.getElementById('filmPresetSelect');
+  if (filmPresetEl) filmPresetEl.addEventListener('change', applySettings);
+  bindRangeControl('filmStrengthRange', 'filmStrengthVal', v => v + '%', (_value, options) => applySettings(options), '%');
+
   // Location icon picker
   const iconButtons = [...document.querySelectorAll('.icon-pick-btn')];
   iconButtons.forEach((btn, index) => {
@@ -8410,6 +8470,7 @@ function _releasePageResources(event) {
   _imgCache.clear();
   for (const canvas of _frameCache.values()) { canvas.width = 0; canvas.height = 0; }
   _frameCache.clear();
+  if (typeof FilmLook !== 'undefined') FilmLook.releaseResources();
   const liveCanvas = document.getElementById('livePreviewCanvas');
   if (liveCanvas) {
     liveCanvas.width = 0;
