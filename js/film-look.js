@@ -302,7 +302,7 @@ const FilmLook = (() => {
   /** Smooth highlight shoulder for linear light above threshold t. */
   function softRollOffLinear(x) {
     if (x <= 0) return 0;
-    const t = 0.78;
+    const t = 0.50;
     if (x <= t) return x;
     return t + (1 - t) * Math.tanh((x - t) / (1 - t));
   }
@@ -314,8 +314,8 @@ const FilmLook = (() => {
 
     // Highlights & Shadows (smooth mid-upper / mid-lower tonal masks)
     if (highlights !== 0) {
-      const wH = y * y * (1 - 0.25 * y);
-      y += (highlights / 100) * 0.20 * wH;
+      const wH = y * y * (1 - 0.2 * y);
+      y += (highlights / 100) * 0.28 * wH;
     }
     if (shadows !== 0) {
       const inv = 1 - y;
