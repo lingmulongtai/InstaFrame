@@ -171,7 +171,7 @@ const FrameEngine = (() => {
    * two eyes place the frame in front of the picture.
    */
   function renderFrame(img, exif, settings, mapOverlayImg = null, {
-    eyeShift = 0, sourceWidth = null, sourceHeight = null,
+    eyeShift = 0, sourceWidth = null, sourceHeight = null, cacheKeySource = null,
   } = {}) {
     const W = sourceWidth || img.naturalWidth || img.videoWidth || img.width;
     const H = sourceHeight || img.naturalHeight || img.videoHeight || img.height;
@@ -181,17 +181,32 @@ const FrameEngine = (() => {
     const canvas = document.createElement('canvas');
     canvas.width  = layout.canvasW;
     canvas.height = layout.canvasH;
+    const filmActive = typeof FilmLook !== 'undefined' && FilmLook.isActive(settings);
+    let photoSource = img;
     try {
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Canvas rendering is unavailable');
-      drawFrameBackground(ctx, img, settings, layout);
-      canvas.layoutIssues = drawFrameContent(ctx, img, exif, settings, layout, mapOverlayImg, photoEyeShift);
+      if (filmActive) {
+        photoSource = FilmLook.applyToSource(img, settings, {
+          cache: true,
+          cacheKeySource: cacheKeySource || img,
+          applyGrain: true,
+          sourceWidth: W,
+          sourceHeight: H,
+        });
+      }
+      drawFrameBackground(ctx, photoSource, settings, layout);
+      canvas.layoutIssues = drawFrameContent(ctx, photoSource, exif, settings, layout, mapOverlayImg, photoEyeShift);
       canvas.photoPlacement = photoPlacement(layout, photoEyeShift);
       return canvas;
     } catch (error) {
       canvas.width = 0;
       canvas.height = 0;
       throw error;
+    } finally {
+      if (filmActive && photoSource !== img && W * H > 32_000_000) {
+        runBestEffortCleanup(() => FilmLook.releaseScratch());
+      }
     }
   }
 
@@ -306,6 +321,7 @@ const FrameEngine = (() => {
         eyeShift,
         sourceWidth: fitted?.sourceWidth,
         sourceHeight: fitted?.sourceHeight,
+        cacheKeySource: img,
       });
       if (signal?.aborted) {
         result.width = 0;
@@ -1298,6 +1314,9 @@ const FrameEngine = (() => {
           if (encoder && encoder.state !== 'closed') encoder.close();
         });
         releaseCanvasBackingStore(canvas);
+        if (typeof FilmLook !== 'undefined' && FilmLook.isActive(settings)) {
+          runBestEffortCleanup(() => FilmLook.releaseScratch());
+        }
       };
       const succeed = blob => {
         if (settled) return;
@@ -1885,6 +1904,9 @@ const FrameEngine = (() => {
       input?.dispose();
       sink.clear();
       releaseCanvasBackingStore(canvas);
+      if (typeof FilmLook !== 'undefined' && FilmLook.isActive(settings)) {
+        runBestEffortCleanup(() => FilmLook.releaseScratch());
+      }
     }
   }
 
@@ -2033,6 +2055,9 @@ const FrameEngine = (() => {
           }
         });
         releaseCanvasBackingStore(canvas);
+        if (typeof FilmLook !== 'undefined' && FilmLook.isActive(settings)) {
+          runBestEffortCleanup(() => FilmLook.releaseScratch());
+        }
         signal?.removeEventListener('abort', abort);
       };
 
@@ -2458,8 +2483,16 @@ const FrameEngine = (() => {
    * issues are stored on layout.layoutIssues.
    */
   function drawVideoFrameSync(ctx, video, exif, settings, layout) {
-    drawFrameBackground(ctx, video, settings, layout);
-    layout.layoutIssues = drawFrameContent(ctx, video, exif, settings, layout);
+    const videoSource = (typeof FilmLook !== 'undefined' && FilmLook.isActive(settings))
+      ? FilmLook.applyToSource(video, settings, {
+        cache: false,
+        applyGrain: false,
+        sourceWidth: layout.W,
+        sourceHeight: layout.H,
+      })
+      : video;
+    drawFrameBackground(ctx, videoSource, settings, layout);
+    layout.layoutIssues = drawFrameContent(ctx, videoSource, exif, settings, layout);
   }
 
   /** Pixel size of the exported frame for a sourceW × sourceH photo or video. */
