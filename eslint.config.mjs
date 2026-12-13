@@ -25,6 +25,7 @@ export default [
         setLang: 'readonly',
         applyTranslations: 'readonly',
         FrameEngine: 'readonly',
+        FilmLook: 'readonly',
         InstaFrameCore: 'readonly',
         InstaFrameHeif: 'readonly',
       },
