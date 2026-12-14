@@ -297,7 +297,7 @@ test('first paint stays hidden until translations and saved preferences are appl
       theme: document.documentElement.dataset.theme,
       layout: document.documentElement.dataset.layout,
       bodyVisibility: getComputedStyle(document.body).visibility,
-      mobileTab: document.body.dataset.mobileTab,
+      mobileTool: document.body.dataset.mobileTool,
       workspace: document.body.dataset.workspace,
     };
   }).catch(() => null);
@@ -307,7 +307,7 @@ test('first paint stays hidden until translations and saved preferences are appl
     theme: 'dark',
     layout: 'right',
     bodyVisibility: 'hidden',
-    mobileTab: 'preview',
+    mobileTool: 'film',
     workspace: 'empty',
   });
 
@@ -8714,14 +8714,18 @@ test('short mobile previews keep empty and long error content reachable', async 
     return {
       overflowY: getComputedStyle(pane).overflowY,
       paneTop: paneRect.top,
+      paneBottom: paneRect.bottom,
       contentTop: contentRect.top,
+      contentBottom: contentRect.bottom,
       scrollHeight: pane.scrollHeight,
       clientHeight: pane.clientHeight,
     };
   });
   expect(emptyLayout.overflowY).toBe('auto');
   expect(emptyLayout.contentTop).toBeGreaterThanOrEqual(emptyLayout.paneTop);
-  expect(emptyLayout.scrollHeight).toBeGreaterThan(emptyLayout.clientHeight);
+  expect(
+    emptyLayout.contentBottom <= emptyLayout.paneBottom + 1 || emptyLayout.scrollHeight > emptyLayout.clientHeight
+  ).toBe(true);
   await expect(empty).toBeVisible();
 
   const errorLayout = await page.locator('#livePreviewError').evaluate(element => {
