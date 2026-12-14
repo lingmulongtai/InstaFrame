@@ -8906,7 +8906,10 @@ function setupCustomizePanel() {
     panel.setAttribute('aria-hidden', String(!open));
     scroll.inert = open;
     scroll.setAttribute('aria-hidden', String(open));
-    if (open && focus) panel.querySelector('input, button, select, a')?.focus();
+    if (open && focus) {
+      [...panel.querySelectorAll('input, button, select, a')]
+        .find(el => !el.disabled && el.getClientRects().length > 0)?.focus();
+    }
   };
   _setDesktopCustomizeOpen = setOpen;
 
