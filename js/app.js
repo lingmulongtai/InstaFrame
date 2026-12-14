@@ -311,6 +311,7 @@ function _syncPreviewControlAvailability() {
     element.inert = !available;
     element.setAttribute('aria-hidden', String(!available));
   }
+  _syncCompareAvailability();
   if (!moveFocus) return;
   const fallback = hasVideo
     ? document.getElementById('videoPlayPauseBtn')
@@ -353,6 +354,356 @@ const _videoThumbnailSources = new WeakMap();
 let   _exportProgressPreviousFocus = null;
 let   _lastProgressAnnouncement = -1;
 
+// ─── Before/after film compare state ──────────────────────────────────────────
+const COMPARE_HOLD_MS = 250;
+const COMPARE_MOVE_THRESHOLD_PX = 10;
+const MAX_COMPARE_BEFORE_PIXELS = 16_000_000;
+const _compareHoldSources = new Set();
+let _compareShown = false;
+let _compareTouchHoldTimer = null;
+const _compareCache = {
+  itemId: null,
+  beforeHash: '',
+  afterHash: '',
+  beforeCanvas: null,
+  ownsBeforeCanvas: false,
+  afterCanvas: null,
+  ownsAfterCanvas: false,
+  videoPausedAfterCanvas: null,
+  videoPausedKey: '',
+  prewarmController: null,
+};
+
+function _beforeSettings(settings = state.settings) {
+  return { ...settings, filmPreset: 'off', filmStrength: 0 };
+}
+
+function _isFilmCompareAvailable() {
+  if (typeof FilmLook === 'undefined' || !FilmLook.isActive(state.settings)) return false;
+  if (!state.items.length) return false;
+  const zone = document.getElementById('dropZone');
+  if (!zone || !zone.classList.contains('has-preview')) return false;
+  const errorEl = document.getElementById('livePreviewError');
+  if (errorEl && !errorEl.hidden) return false;
+  return true;
+}
+
+function _isCompareActive() {
+  return _compareShown && _isFilmCompareAvailable();
+}
+
+function _releaseCompareCanvas(canvas, owned) {
+  if (owned && canvas) {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+function _clearCompareCache({ keepBefore = false } = {}) {
+  _compareCache.prewarmController?.abort();
+  _compareCache.prewarmController = null;
+  if (!keepBefore) {
+    _releaseCompareCanvas(_compareCache.beforeCanvas, _compareCache.ownsBeforeCanvas);
+    _compareCache.beforeCanvas = null;
+    _compareCache.beforeHash = '';
+    _compareCache.ownsBeforeCanvas = false;
+    _compareCache.itemId = null;
+  }
+  _releaseCompareCanvas(_compareCache.afterCanvas, _compareCache.ownsAfterCanvas);
+  _compareCache.afterCanvas = null;
+  _compareCache.afterHash = '';
+  _compareCache.ownsAfterCanvas = false;
+  if (_compareCache.videoPausedAfterCanvas) {
+    _compareCache.videoPausedAfterCanvas.width = 0;
+    _compareCache.videoPausedAfterCanvas.height = 0;
+    _compareCache.videoPausedAfterCanvas = null;
+  }
+  _compareCache.videoPausedKey = '';
+}
+
+function _cancelCompareTouchHoldTimer() {
+  if (_compareTouchHoldTimer !== null) {
+    clearTimeout(_compareTouchHoldTimer);
+    _compareTouchHoldTimer = null;
+  }
+}
+
+function _syncCompareIndicators() {
+  const active = _isCompareActive();
+  const zone = document.getElementById('dropZone');
+  const badge = document.getElementById('previewCompareBadge');
+  const btn = document.getElementById('previewCompareBtn');
+  if (zone) zone.classList.toggle('is-comparing', active);
+  if (badge) badge.hidden = !active;
+  if (btn) {
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  }
+}
+
+function _syncCompareAvailability() {
+  const available = _isFilmCompareAvailable();
+  const btn = document.getElementById('previewCompareBtn');
+  if (btn) {
+    if (!available && document.activeElement === btn) {
+      document.getElementById('zoomLabel')?.focus();
+    }
+    btn.hidden = !available;
+    btn.disabled = !available;
+  }
+  if (!available && (_compareShown || _compareHoldSources.size > 0)) {
+    _clearCompareHold();
+  } else {
+    _syncCompareIndicators();
+  }
+}
+
+function _setCompareActive(active, source) {
+  if (active) {
+    if (!_isFilmCompareAvailable()) return;
+    if (document.querySelector('.map-modal.open')) return;
+    _compareHoldSources.add(source || 'default');
+  } else if (source) {
+    _compareHoldSources.delete(source);
+  } else {
+    _compareHoldSources.clear();
+  }
+  const next = _compareHoldSources.size > 0 && _isFilmCompareAvailable();
+  if (next === _compareShown) {
+    _syncCompareIndicators();
+    return;
+  }
+  _compareShown = next;
+  _syncCompareIndicators();
+  _applyComparePreviewState();
+}
+
+function _clearCompareHold() {
+  _cancelCompareTouchHoldTimer();
+  const wasShown = _compareShown;
+  _compareHoldSources.clear();
+  _compareShown = false;
+  _syncCompareIndicators();
+  if (wasShown) _applyComparePreviewState();
+}
+
+function _snapshotCanvas(source) {
+  if (!source || !(source.width > 0 && source.height > 0)) return null;
+  const copy = document.createElement('canvas');
+  copy.width = source.width;
+  copy.height = source.height;
+  const ctx = copy.getContext('2d');
+  if (!ctx) {
+    copy.width = 0;
+    copy.height = 0;
+    return null;
+  }
+  ctx.drawImage(source, 0, 0, copy.width, copy.height);
+  return copy;
+}
+
+function _drawCanvasSwapFast(canvas, pane, emptyEl, src) {
+  if (!canvas || !pane || !src || !(src.width > 0 && src.height > 0)) return false;
+  const sameComposition = canvas.width > 0 && canvas.height > 0 && canvas.style.display === 'block' &&
+    canvas.dataset.compositionWidth === String(src.width) &&
+    canvas.dataset.compositionHeight === String(src.height);
+  const sameBacking = canvas.width > 0 && canvas.height > 0 && canvas.style.display === 'block' &&
+    canvas.width === src.width && canvas.height === src.height;
+  if (sameComposition || sameBacking) {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return false;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
+    if (sameComposition) {
+      _clearLivePreviewDetail();
+      _drawVisiblePreviewDetail(canvas, pane, src);
+    } else {
+      _clearLivePreviewDetail();
+    }
+    return true;
+  }
+  _drawFrameToCanvas(canvas, pane, emptyEl, src);
+  applyPreviewTransform();
+  _drawVisiblePreviewDetail(canvas, pane, src);
+  return true;
+}
+
+function _bindCompareAfter(item, afterHash, afterCanvas, { retained = true } = {}) {
+  if (!item || item.isVideo || !_isFilmCompareAvailable()) {
+    _clearCompareCache();
+    return;
+  }
+  const beforeHash = `${item.id}|${_previewSettingsHash(_beforeSettings())}`;
+  const keepBefore = _compareCache.itemId === item.id &&
+    _compareCache.beforeHash === beforeHash &&
+    _compareCache.beforeCanvas?.width > 0 &&
+    _compareCache.beforeCanvas?.height > 0;
+  _clearCompareCache({ keepBefore });
+  _compareCache.itemId = item.id;
+  _compareCache.beforeHash = beforeHash;
+  _compareCache.afterHash = afterHash;
+
+  if (retained && afterCanvas?.width > 0 && afterCanvas?.height > 0) {
+    _compareCache.afterCanvas = afterCanvas;
+    _compareCache.ownsAfterCanvas = false;
+  } else {
+    const liveCanvas = document.getElementById('livePreviewCanvas');
+    const snap = _snapshotCanvas(liveCanvas);
+    if (snap) {
+      _compareCache.afterCanvas = snap;
+      _compareCache.ownsAfterCanvas = true;
+    }
+  }
+
+  if (!keepBefore) {
+    const cachedBefore = _frameCache.get(beforeHash);
+    if (cachedBefore && cachedBefore.width > 0 && cachedBefore.height > 0) {
+      _compareCache.beforeCanvas = cachedBefore;
+      _compareCache.ownsBeforeCanvas = false;
+    }
+  }
+}
+
+async function _prewarmCompareBefore(item, {
+  previewImage = null,
+  mapOverlayImg = null,
+  afterCanvas = null,
+} = {}) {
+  if (!item || item.isVideo || !_isFilmCompareAvailable() || _pageResourcesReleased) return;
+  const beforeHash = `${item.id}|${_previewSettingsHash(_beforeSettings())}`;
+  if (_compareCache.itemId === item.id &&
+      _compareCache.beforeHash === beforeHash &&
+      _compareCache.beforeCanvas?.width > 0 &&
+      _compareCache.beforeCanvas?.height > 0) {
+    return;
+  }
+  const cachedBefore = _frameCache.get(beforeHash);
+  if (cachedBefore && cachedBefore.width > 0 && cachedBefore.height > 0) {
+    if (_compareCache.itemId === item.id && _compareCache.beforeHash === beforeHash) {
+      _releaseCompareCanvas(_compareCache.beforeCanvas, _compareCache.ownsBeforeCanvas);
+      _compareCache.beforeCanvas = cachedBefore;
+      _compareCache.ownsBeforeCanvas = false;
+    }
+    return;
+  }
+
+  _compareCache.prewarmController?.abort();
+  const controller = new AbortController();
+  const { signal } = controller;
+  _compareCache.prewarmController = controller;
+  let loadedImg = previewImage;
+  let releaseLoaded = false;
+  let renderedBefore = null;
+  try {
+    if (!loadedImg) {
+      loadedImg = await _waitForPreviewResource(_loadPreviewImage(item), signal);
+      releaseLoaded = _imgCache.get(item.id)?.img !== loadedImg;
+    }
+    if (signal.aborted || _pageResourcesReleased || getSelectedPreviewItem() !== item) return;
+    let overlay = mapOverlayImg;
+    if (!overlay && state.settings.showMapOverlay && state.settings.showLocation &&
+        item.exif && item.exif.latitude != null && item.exif.longitude != null) {
+      overlay = await _fetchMapOverlayImage(item.exif.latitude, item.exif.longitude, 13, signal);
+    }
+    if (signal.aborted || _pageResourcesReleased || getSelectedPreviewItem() !== item) return;
+
+    const liveCanvas = document.getElementById('livePreviewCanvas');
+    const afterPixels = afterCanvas ? afterCanvas.width * afterCanvas.height : 0;
+    const useFullLayout = afterPixels > 0 && afterPixels <= MAX_COMPARE_BEFORE_PIXELS;
+    const maxPx = useFullLayout
+      ? PREVIEW_LAYOUT_LONG_EDGE
+      : Math.min(PREVIEW_LAYOUT_LONG_EDGE, Math.max(960, liveCanvas?.width || 0, liveCanvas?.height || 0));
+
+    renderedBefore = await FrameEngine.renderFrameWhenReady(
+      loadedImg,
+      item.exif,
+      _beforeSettings(),
+      { maxPreviewPx: maxPx, mapOverlayImg: overlay, signal }
+    );
+    if (signal.aborted || _pageResourcesReleased || getSelectedPreviewItem() !== item) {
+      renderedBefore.width = 0;
+      renderedBefore.height = 0;
+      return;
+    }
+    const currentBeforeHash = `${item.id}|${_previewSettingsHash(_beforeSettings())}`;
+    if (currentBeforeHash !== beforeHash || !_isFilmCompareAvailable()) {
+      renderedBefore.width = 0;
+      renderedBefore.height = 0;
+      return;
+    }
+    _releaseCompareCanvas(_compareCache.beforeCanvas, _compareCache.ownsBeforeCanvas);
+    _compareCache.itemId = item.id;
+    _compareCache.beforeHash = beforeHash;
+    _compareCache.beforeCanvas = renderedBefore;
+    _compareCache.ownsBeforeCanvas = true;
+    renderedBefore = null;
+    if (_isCompareActive()) _applyComparePreviewState();
+  } catch (error) {
+    if (error?.name !== 'AbortError') {
+      // Compare prewarm is opportunistic; never surface an error over a working preview.
+    }
+  } finally {
+    if (renderedBefore) {
+      renderedBefore.width = 0;
+      renderedBefore.height = 0;
+    }
+    if (releaseLoaded && loadedImg) _releaseDecodedImageSource(loadedImg);
+    if (_compareCache.prewarmController === controller) _compareCache.prewarmController = null;
+  }
+}
+
+function _applyComparePreviewState() {
+  const item = getSelectedPreviewItem();
+  const canvas = document.getElementById('livePreviewCanvas');
+  const pane = document.getElementById('dropZone');
+  const emptyEl = document.getElementById('previewEmpty');
+  if (!item || !canvas || !pane || !pane.classList.contains('has-preview')) return;
+
+  const showingBefore = _isCompareActive();
+
+  if (item.isVideo) {
+    _redrawLiveVideoFrameNow();
+    return;
+  }
+
+  if (_spatialPreview.on && _isSpatialItem(item)) {
+    _drawSpatialWiggleFrame({ advance: false });
+    return;
+  }
+
+  const beforeHash = `${item.id}|${_previewSettingsHash(_beforeSettings())}`;
+  const afterHash = `${item.id}|${_previewSettingsHash()}`;
+
+  if (showingBefore) {
+    const beforeSrc = (_compareCache.itemId === item.id &&
+        _compareCache.beforeHash === beforeHash &&
+        _compareCache.beforeCanvas?.width > 0)
+      ? _compareCache.beforeCanvas
+      : _frameCache.get(beforeHash);
+    if (beforeSrc && beforeSrc.width > 0 && beforeSrc.height > 0) {
+      _drawCanvasSwapFast(canvas, pane, emptyEl, beforeSrc);
+    } else {
+      void _prewarmCompareBefore(item);
+    }
+    return;
+  }
+
+  const afterSrc = (_compareCache.itemId === item.id &&
+      _compareCache.afterHash === afterHash &&
+      _compareCache.afterCanvas?.width > 0)
+    ? _compareCache.afterCanvas
+    : (!_isSpatialItem(item) && item.status === 'done' && item.canvas?.width > 0)
+      ? item.canvas
+      : _frameCache.get(afterHash);
+  if (afterSrc && afterSrc.width > 0 && afterSrc.height > 0) {
+    _drawCanvasSwapFast(canvas, pane, emptyEl, afterSrc);
+  } else {
+    scheduleLivePreview();
+  }
+}
+
 // ─── Video canvas preview loop ────────────────────────────────────────────────
 let _videoPreviewFrameHandle = null;
 let _videoPreviewFrameMode = null; // 'video', 'animation', or 'timeout'
@@ -381,6 +732,7 @@ function _syncModalBackgroundInert() {
 
 function _setModalOpen(modal, open) {
   if (!modal) return;
+  if (open) _clearCompareHold();
   modal.classList.toggle('open', open);
   _syncModalBackgroundInert();
 }
@@ -1188,7 +1540,18 @@ function _markSpatialCard(item) {
 const SPATIAL_WIGGLE_MS = 140;
 const SPATIAL_MAX_EYE_SHIFT = 0.06;
 const SPATIAL_MODES = ['heic', 'sbs', '2d'];
-const _spatialPreview = { on: false, itemId: null, key: '', eyes: null, timer: null, phase: 0, controller: null };
+const _spatialPreview = {
+  on: false,
+  itemId: null,
+  key: '',
+  eyes: null,
+  beforeKey: '',
+  beforeEyes: null,
+  beforeController: null,
+  timer: null,
+  phase: 0,
+  controller: null,
+};
 let _spatialHeicSupportPromise = null;
 let _spatialHeicSupported = null;
 
@@ -1255,7 +1618,7 @@ async function _loadStereoSources(item, signal) {
 }
 
 /** Render both framed eyes. Returns canvases plus where the photo was placed. */
-async function _renderStereoEyes(item, { maxPreviewPx = null, signal = null } = {}) {
+async function _renderStereoEyes(item, { maxPreviewPx = null, signal = null, settings = state.settings } = {}) {
   await _photoDecodeFile(item, signal);
   if (!_isSpatialItem(item)) throw new Error('Not a spatial photo');
   const sources = await _loadStereoSources(item, signal);
@@ -1263,13 +1626,13 @@ async function _renderStereoEyes(item, { maxPreviewPx = null, signal = null } = 
   try {
     const shift = _spatialEyeShift(item);
     let mapOverlayImg = null;
-    if (state.settings.showMapOverlay && state.settings.showLocation &&
+    if (settings.showMapOverlay && settings.showLocation &&
         item.exif && item.exif.latitude != null && item.exif.longitude != null) {
       mapOverlayImg = await _fetchMapOverlayImage(item.exif.latitude, item.exif.longitude, 13, signal);
     }
     const options = { maxPreviewPx, mapOverlayImg, signal };
-    left = await FrameEngine.renderFrameWhenReady(sources.left, item.exif, state.settings, { ...options, eyeShift: -shift });
-    const right = await FrameEngine.renderFrameWhenReady(sources.right, item.exif, state.settings, { ...options, eyeShift: shift });
+    left = await FrameEngine.renderFrameWhenReady(sources.left, item.exif, settings, { ...options, eyeShift: -shift });
+    const right = await FrameEngine.renderFrameWhenReady(sources.right, item.exif, settings, { ...options, eyeShift: shift });
     return {
       left,
       right,
@@ -1303,10 +1666,15 @@ function _stopSpatialWiggle({ release = false } = {}) {
   _spatialPreview.timer = null;
   _spatialPreview.controller?.abort();
   _spatialPreview.controller = null;
+  _spatialPreview.beforeController?.abort();
+  _spatialPreview.beforeController = null;
   if (release) {
     _releaseStereoEyes(_spatialPreview.eyes);
     _spatialPreview.eyes = null;
     _spatialPreview.key = '';
+    _releaseStereoEyes(_spatialPreview.beforeEyes);
+    _spatialPreview.beforeEyes = null;
+    _spatialPreview.beforeKey = '';
   }
 }
 
@@ -1321,11 +1689,13 @@ function _syncSpatialPreviewControl() {
   if (!available) _stopSpatialWiggle({ release: true });
 }
 
-function _drawSpatialWiggleFrame() {
+function _drawSpatialWiggleFrame({ advance = true } = {}) {
   const item = getSelectedPreviewItem();
-  const eyes = _spatialPreview.eyes;
+  const eyes = (_isCompareActive() && _spatialPreview.beforeEyes)
+    ? _spatialPreview.beforeEyes
+    : _spatialPreview.eyes;
   if (!_spatialPreview.on || !eyes || item?.id !== _spatialPreview.itemId || document.hidden) return;
-  _spatialPreview.phase ^= 1;
+  if (advance) _spatialPreview.phase ^= 1;
   const eye = _spatialPreview.phase ? eyes.right : eyes.left;
   const canvas = document.getElementById('livePreviewCanvas');
   const pane = document.getElementById('dropZone');
@@ -1344,6 +1714,38 @@ function _drawSpatialWiggleFrame() {
     }
   } catch {
     _stopSpatialWiggle();
+  }
+}
+
+async function _prewarmSpatialBeforeEyes(item) {
+  if (!_spatialPreview.on || !_isSpatialItem(item) || !_isFilmCompareAvailable()) return;
+  const beforeSettings = _beforeSettings();
+  const beforeKey = `${item.id}|${_previewSettingsHash(beforeSettings)}|${state.settings.spatialDepth}`;
+  if (_spatialPreview.beforeKey === beforeKey && _spatialPreview.beforeEyes) return;
+  _spatialPreview.beforeController?.abort();
+  const controller = new AbortController();
+  _spatialPreview.beforeController = controller;
+  let beforeEyes = null;
+  try {
+    beforeEyes = await _renderStereoEyes(item, {
+      maxPreviewPx: PREVIEW_LAYOUT_LONG_EDGE,
+      signal: controller.signal,
+      settings: beforeSettings,
+    });
+    if (controller.signal.aborted || getSelectedPreviewItem() !== item || !_spatialPreview.on) {
+      _releaseStereoEyes(beforeEyes);
+      return;
+    }
+    _releaseStereoEyes(_spatialPreview.beforeEyes);
+    _spatialPreview.beforeEyes = beforeEyes;
+    _spatialPreview.beforeKey = beforeKey;
+    beforeEyes = null;
+    if (_isCompareActive()) _drawSpatialWiggleFrame({ advance: false });
+  } catch (_) {
+    // Optional prewarm for 3D compare
+  } finally {
+    if (beforeEyes) _releaseStereoEyes(beforeEyes);
+    if (_spatialPreview.beforeController === controller) _spatialPreview.beforeController = null;
   }
 }
 
@@ -1375,6 +1777,15 @@ async function _refreshSpatialPreview() {
     _spatialPreview.key = key;
     _spatialPreview.itemId = item.id;
     if (_spatialPreview.controller === controller) _spatialPreview.controller = null;
+  }
+  if (_isFilmCompareAvailable()) {
+    void _prewarmSpatialBeforeEyes(item);
+  } else {
+    _spatialPreview.beforeController?.abort();
+    _spatialPreview.beforeController = null;
+    _releaseStereoEyes(_spatialPreview.beforeEyes);
+    _spatialPreview.beforeEyes = null;
+    _spatialPreview.beforeKey = '';
   }
   if (!_spatialPreview.timer) {
     _spatialPreview.timer = setInterval(_drawSpatialWiggleFrame, SPATIAL_WIGGLE_MS);
@@ -5161,6 +5572,7 @@ function resetPreviewView() {
 // ─── Item Selection for Preview ───────────────────────────────────────────────
 function selectItem(id, { switchMobileTab = true } = {}) {
   _flushLiveExifEdit();
+  _clearCompareHold();
   state.selectedItemId = id;
   for (const item of state.items) {
     if (item.id !== id && !item.exportController) item.videoReadController?.abort();
@@ -5213,11 +5625,14 @@ function _resizeCanvasBackingStore(canvas, width, height) {
  * Stable hash of settings that affect composition. Preview quality is excluded:
  * it changes backing-store density only, never layout geometry.
  */
-function _previewSettingsHash() {
-  const s = state.settings;
+function _previewSettingsHash(settings = state.settings) {
+  const s = settings;
+  const filmActive = typeof FilmLook !== 'undefined' && FilmLook.isActive(s);
+  const filmPresetKey = filmActive ? FilmLook.normalizePresetId(s.filmPreset) : 'off';
+  const filmStrengthKey = filmActive ? FilmLook.normalizeStrength(s.filmStrength) : 0;
   return ['stable-layout-v2',
     s.frameColor, s.frameBackground, s.blurRadius, s.blurStyle, s.blurBrightness,
-    s.filmPreset, s.filmStrength,
+    filmPresetKey, filmStrengthKey,
     s.thicknessScale, s.imageOffsetY, s.fontFamily,
     s.shotOnFontScale, s.exifFontScale, s.lineGapScale, s.textOffsetY,
     ...TEXT_STYLE_SETTING_IDS.map(id => !!s[id]), s.textColorMode, s.textColor,
@@ -5235,6 +5650,7 @@ function _releaseDecodedImageSource(image, objectUrl = null) {
 
 /** Drop all cached data for one item (call on remove + EXIF edit). */
 function _invalidateItemCache(itemId) {
+  if (_compareCache.itemId === itemId) _clearCompareCache();
   _imgLoadEntries.get(itemId)?.controller.abort();
   _imgLoadEntries.delete(itemId);
   const transientImg = _transientPreviewImages.get(itemId);
@@ -5265,6 +5681,11 @@ function _releaseItemOutput(item) {
   item.thumbnailController?.abort();
   _cancelQueuedVideoThumbnail(item);
   item.thumbnailController = null;
+  if (item.canvas && _compareCache.afterCanvas === item.canvas) {
+    _compareCache.afterCanvas = null;
+    _compareCache.afterHash = '';
+    _compareCache.ownsAfterCanvas = false;
+  }
   if (item.canvas) { item.canvas.width = 0; item.canvas.height = 0; }
   item.canvas = null;
   item.videoBlob = null;
@@ -5597,6 +6018,7 @@ function _setLivePreviewError(message = '') {
     _showLayoutIssues([]);
     error.hidden = false;
     error.textContent = message;
+    _syncCompareAvailability();
     const toast = document.getElementById('toast');
     if (toast?.textContent === message && toast.getAttribute('role') === 'alert') {
       toast.removeAttribute('role');
@@ -5606,6 +6028,7 @@ function _setLivePreviewError(message = '') {
   }
   error.hidden = true;
   error.textContent = '';
+  _syncCompareAvailability();
 }
 
 function _handleLivePreviewRenderFailure(error) {
@@ -5752,6 +6175,84 @@ function _armLiveVideoSourceHandlers(video, item) {
   return generation;
 }
 
+function _drawLiveVideoFrame(item, video, canvas, pane) {
+  const effectiveSettings = _isCompareActive() ? _beforeSettings(state.settings) : state.settings;
+  const layout = FrameEngine.computeVideoFrameLayout(
+    video.videoWidth, video.videoHeight, effectiveSettings, item.exif || {}
+  );
+
+  const areaW = Math.max(pane.clientWidth  - 40, 80);
+  const areaH = Math.max(pane.clientHeight - 40, 60);
+  const ratio = layout.canvasH / layout.canvasW;
+
+  let dispW = Math.min(areaW, Math.round(areaH / ratio));
+  let dispH = Math.round(dispW * ratio);
+  if (dispH > areaH) { dispH = areaH; dispW = Math.round(areaH / ratio); }
+  dispW = Math.max(dispW, 80);
+  dispH = Math.max(dispH, 60);
+
+  const backingScale = _getLivePreviewBackingScale(dispW, dispH).scale;
+
+  const targetW = Math.round(dispW * backingScale);
+  const targetH = Math.round(dispH * backingScale);
+
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    _resizeCanvasBackingStore(canvas, targetW, targetH);
+    canvas.style.width  = dispW + 'px';
+    canvas.style.height = dispH + 'px';
+  }
+
+  const firstShow = canvas.style.display === 'none' || canvas.style.display === '';
+  if (firstShow) canvas.style.opacity = '0';
+  canvas.style.display = 'block';
+  if (firstShow) { void canvas.offsetWidth; canvas.style.opacity = '1'; }
+
+  const ctx = canvas.getContext('2d');
+  const pausedKey = (video.paused || video.ended)
+    ? `${item.id}|${video.currentTime.toFixed(4)}|${targetW}x${targetH}|${_previewSettingsHash()}`
+    : '';
+  if (!_isCompareActive() && pausedKey &&
+      _compareCache.videoPausedKey === pausedKey &&
+      _compareCache.videoPausedAfterCanvas?.width === targetW &&
+      _compareCache.videoPausedAfterCanvas?.height === targetH) {
+    ctx.clearRect(0, 0, targetW, targetH);
+    ctx.drawImage(_compareCache.videoPausedAfterCanvas, 0, 0, targetW, targetH);
+  } else {
+    ctx.save();
+    ctx.scale(targetW / layout.canvasW, targetH / layout.canvasH);
+    FrameEngine.drawVideoFrameSync(ctx, video, item.exif || {}, effectiveSettings, layout);
+    ctx.restore();
+    if (!_isCompareActive() && pausedKey && _isFilmCompareAvailable()) {
+      const snap = _snapshotCanvas(canvas);
+      if (snap) {
+        if (_compareCache.videoPausedAfterCanvas) {
+          _compareCache.videoPausedAfterCanvas.width = 0;
+          _compareCache.videoPausedAfterCanvas.height = 0;
+        }
+        _compareCache.videoPausedAfterCanvas = snap;
+        _compareCache.videoPausedKey = pausedKey;
+      }
+    }
+  }
+  _showLayoutIssues(layout.layoutIssues);
+  _clearLiveVideoReadinessGuard(video);
+  applyPreviewTransform();
+}
+
+function _redrawLiveVideoFrameNow() {
+  const item = getSelectedPreviewItem();
+  const video = document.getElementById('livePreviewVideo');
+  const canvas = document.getElementById('livePreviewCanvas');
+  const pane = document.getElementById('dropZone');
+  if (!item?.isVideo || !video || !canvas || !pane) return;
+  if (!video.videoWidth || !video.videoHeight || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+  try {
+    _drawLiveVideoFrame(item, video, canvas, pane);
+  } catch (error) {
+    _failLiveVideoPreview(item.id, video._previewSourceGeneration, { error });
+  }
+}
+
 /**
  * Render decoded video frames (with EXIF text overlay) onto livePreviewCanvas.
  * Modern browsers schedule one draw per decoded frame; older browsers use a
@@ -5803,45 +6304,7 @@ function _startVideoCanvasPreview(item) {
       return;
     }
 
-    const layout = FrameEngine.computeVideoFrameLayout(
-      video.videoWidth, video.videoHeight, state.settings, item.exif || {}
-    );
-
-    const areaW = Math.max(pane.clientWidth  - 40, 80);
-    const areaH = Math.max(pane.clientHeight - 40, 60);
-    const ratio = layout.canvasH / layout.canvasW;
-
-    let dispW = Math.min(areaW, Math.round(areaH / ratio));
-    let dispH = Math.round(dispW * ratio);
-    if (dispH > areaH) { dispH = areaH; dispW = Math.round(areaH / ratio); }
-    dispW = Math.max(dispW, 80);
-    dispH = Math.max(dispH, 60);
-
-    const backingScale = _getLivePreviewBackingScale(dispW, dispH).scale;
-
-    const targetW = Math.round(dispW * backingScale);
-    const targetH = Math.round(dispH * backingScale);
-
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      _resizeCanvasBackingStore(canvas, targetW, targetH);
-      canvas.style.width  = dispW + 'px';
-      canvas.style.height = dispH + 'px';
-    }
-
-    const firstShow = canvas.style.display === 'none' || canvas.style.display === '';
-    if (firstShow) canvas.style.opacity = '0';
-    canvas.style.display = 'block';
-    if (firstShow) { void canvas.offsetWidth; canvas.style.opacity = '1'; }
-
-    const ctx = canvas.getContext('2d');
-    ctx.save();
-    ctx.scale(targetW / layout.canvasW, targetH / layout.canvasH);
-    FrameEngine.drawVideoFrameSync(ctx, video, item.exif || {}, state.settings, layout);
-    ctx.restore();
-    _showLayoutIssues(layout.layoutIssues);
-    _clearLiveVideoReadinessGuard(video);
-
-    applyPreviewTransform();
+    _drawLiveVideoFrame(item, video, canvas, pane);
     if (video.paused || video.ended || document.hidden) return;
     if (video._previewVideoFrameCallbacksUnavailable ||
         typeof video.requestVideoFrameCallback !== 'function') {
@@ -5875,6 +6338,8 @@ async function renderLivePreview() {
 
   // ── Empty state ────────────────────────────────────────────────────────────
   if (state.items.length === 0) {
+    _clearCompareHold();
+    _clearCompareCache();
     _disposeLiveVideoSource();
     _clearLivePreviewDetail();
     canvas.style.display = 'none';
@@ -5948,22 +6413,38 @@ async function renderLivePreview() {
   pane.classList.remove('has-video');
   _syncPreviewControlAvailability();
 
+  const hash   = `${item.id}|${_previewSettingsHash()}`;
+  const beforeHash = `${item.id}|${_previewSettingsHash(_beforeSettings())}`;
+
   if (!_isSpatialItem(item) && item.status === 'done' && item.canvas) {
-    _drawFrameToCanvas(canvas, pane, emptyEl, item.canvas);
+    _bindCompareAfter(item, hash, item.canvas, { retained: true });
+    const displaySrc = (_isCompareActive() &&
+        _compareCache.beforeHash === beforeHash &&
+        _compareCache.beforeCanvas?.width > 0)
+      ? _compareCache.beforeCanvas
+      : item.canvas;
+    _drawFrameToCanvas(canvas, pane, emptyEl, displaySrc);
     applyPreviewTransform();
-    _drawVisiblePreviewDetail(canvas, pane, item.canvas);
+    _drawVisiblePreviewDetail(canvas, pane, displaySrc);
+    if (_isFilmCompareAvailable()) void _prewarmCompareBefore(item, { afterCanvas: item.canvas });
     return;
   }
 
   // ── Canvas preview with caching ────────────────────────────────────────────
-  const hash   = `${item.id}|${_previewSettingsHash()}`;
   const cached = _frameCache.get(hash);
 
   // Cache hit: draw immediately and return
   if (cached) {
-    _drawFrameToCanvas(canvas, pane, emptyEl, cached);
+    _bindCompareAfter(item, hash, cached, { retained: true });
+    const displaySrc = (_isCompareActive() &&
+        _compareCache.beforeHash === beforeHash &&
+        _compareCache.beforeCanvas?.width > 0)
+      ? _compareCache.beforeCanvas
+      : cached;
+    _drawFrameToCanvas(canvas, pane, emptyEl, displaySrc);
     applyPreviewTransform();
-    _drawVisiblePreviewDetail(canvas, pane, cached);
+    _drawVisiblePreviewDetail(canvas, pane, displaySrc);
+    if (_isFilmCompareAvailable()) void _prewarmCompareBefore(item, { afterCanvas: cached });
     return;
   }
 
@@ -6019,17 +6500,51 @@ async function renderLivePreview() {
       const oldCanvas = _frameCache.get(oldest);
       if (oldCanvas) {
         cachedPixels -= oldCanvas.width * oldCanvas.height;
-        oldCanvas.width = 0;
-        oldCanvas.height = 0;
+        const preserveBefore = oldCanvas === _compareCache.beforeCanvas &&
+          oldCanvas.width * oldCanvas.height <= MAX_COMPARE_BEFORE_PIXELS;
+        const preserveAfter = oldCanvas === _compareCache.afterCanvas &&
+          oldCanvas.width * oldCanvas.height <= MAX_COMPARE_BEFORE_PIXELS;
+        if (preserveBefore) {
+          _compareCache.ownsBeforeCanvas = true;
+        } else if (preserveAfter) {
+          _compareCache.ownsAfterCanvas = true;
+        } else {
+          if (oldCanvas === _compareCache.beforeCanvas) {
+            _compareCache.beforeCanvas = null;
+            _compareCache.beforeHash = '';
+            _compareCache.ownsBeforeCanvas = false;
+          }
+          if (oldCanvas === _compareCache.afterCanvas) {
+            _compareCache.afterCanvas = null;
+            _compareCache.afterHash = '';
+            _compareCache.ownsAfterCanvas = false;
+          }
+          oldCanvas.width = 0;
+          oldCanvas.height = 0;
+        }
       }
       _frameCache.delete(oldest);
+    }
+    if (renderedPixels <= MAX_FRAME_CACHE_PIXELS) {
+      _frameCache.set(hash, rendered);
+      retainRendered = true;
     }
     _drawFrameToCanvas(canvas, pane, emptyEl, rendered);
     applyPreviewTransform();
     _drawVisiblePreviewDetail(canvas, pane, rendered);
-    if (renderedPixels <= MAX_FRAME_CACHE_PIXELS) {
-      _frameCache.set(hash, rendered);
-      retainRendered = true;
+    if (_isFilmCompareAvailable()) {
+      _bindCompareAfter(item, hash, rendered, { retained: retainRendered });
+      if (_isCompareActive() &&
+          _compareCache.beforeHash === beforeHash &&
+          _compareCache.beforeCanvas?.width > 0) {
+        _drawCanvasSwapFast(canvas, pane, emptyEl, _compareCache.beforeCanvas);
+      } else if (releasePreviewImage) {
+        await _prewarmCompareBefore(item, { previewImage, mapOverlayImg, afterCanvas: rendered });
+      } else {
+        void _prewarmCompareBefore(item, { previewImage, mapOverlayImg, afterCanvas: rendered });
+      }
+    } else {
+      _clearCompareCache();
     }
   } catch (error) {
     if (error?.name === 'AbortError' || signal.aborted || seq !== _renderSeq) return;
@@ -6643,6 +7158,7 @@ function updateUI() {
   if (hasItems) _setFontPickerPreviewing(true);
   _syncSpatialExportControls();
   _syncSpatialPreviewControl();
+  _syncCompareAvailability();
   const hasPendingImports = _reservedImportItems > 0;
   const hasWorkspaceItems = hasItems || hasPendingImports;
   const hasExportableItems = _hasExportableItems();
@@ -8468,6 +8984,9 @@ function _releasePageResources(event) {
   _transientPreviewImages.clear();
   for (const entry of _imgCache.values()) _releaseDecodedImageSource(entry.img, entry.objUrl);
   _imgCache.clear();
+  _clearCompareHold();
+  _clearCompareCache();
+  _stopSpatialWiggle({ release: true });
   for (const canvas of _frameCache.values()) { canvas.width = 0; canvas.height = 0; }
   _frameCache.clear();
   if (typeof FilmLook !== 'undefined') FilmLook.releaseResources();

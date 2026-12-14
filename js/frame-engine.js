@@ -172,6 +172,7 @@ const FrameEngine = (() => {
    */
   function renderFrame(img, exif, settings, mapOverlayImg = null, {
     eyeShift = 0, sourceWidth = null, sourceHeight = null, cacheKeySource = null,
+    filmCache = true,
   } = {}) {
     const W = sourceWidth || img.naturalWidth || img.videoWidth || img.width;
     const H = sourceHeight || img.naturalHeight || img.videoHeight || img.height;
@@ -188,7 +189,7 @@ const FrameEngine = (() => {
       if (!ctx) throw new Error('Canvas rendering is unavailable');
       if (filmActive) {
         photoSource = FilmLook.applyToSource(img, settings, {
-          cache: true,
+          cache: filmCache,
           cacheKeySource: cacheKeySource || img,
           applyGrain: true,
           sourceWidth: W,
@@ -304,7 +305,7 @@ const FrameEngine = (() => {
    */
   async function renderFrameWhenReady(img, exif, settings, {
     maxPreviewPx = null, mapOverlayImg = null, signal = null, eyeShift = 0,
-    photoLimits = null,
+    photoLimits = null, filmCache = true,
   } = {}) {
     assertNotAborted(signal);
     await loadFrameFonts(settings, signal);
@@ -322,6 +323,7 @@ const FrameEngine = (() => {
         sourceWidth: fitted?.sourceWidth,
         sourceHeight: fitted?.sourceHeight,
         cacheKeySource: img,
+        filmCache,
       });
       if (signal?.aborted) {
         result.width = 0;
