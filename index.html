@@ -23,7 +23,7 @@
   <link rel="stylesheet" href="css/workspace.css">
 
 </head>
-<body data-mobile-tab="preview" data-workspace="empty">
+<body data-workspace="empty" data-mobile-tool="film" data-mobile-panel="open">
 <div class="app-shell">
 
   <!-- ─── Sidebar ─────────────────────────────────────────────────────────── -->
@@ -51,10 +51,69 @@
       </div>
     </div>
 
+    <!-- ─── Mobile horizontal tool strip (shown on mobile when media is loaded) ─── -->
+    <nav class="mobile-tool-strip" id="mobileToolStrip" role="tablist" data-i18n="mobileToolStripLabel" data-i18n-attr="aria-label" hidden>
+      <button type="button" class="mobile-tool-btn active" id="toolBtnFilm" role="tab" aria-selected="true" aria-controls="sectionFilm" tabindex="0" data-tool="film">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M4.5 2.5v11M11.5 2.5v11M1.5 5.5h3M1.5 8h3M1.5 10.5h3M11.5 5.5h3M11.5 8h3M11.5 10.5h3"/></svg>
+        <span data-i18n="toolFilm">Film</span>
+      </button>
+      <button type="button" class="mobile-tool-btn" id="toolBtnFrame" role="tab" aria-selected="false" aria-controls="sectionFrame" tabindex="-1" data-tool="frame">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="1.5"/><path d="M1.5 11 5 7.5l3 3 2.5-2.5L15 12.5"/><circle cx="5.5" cy="5" r="1.4" fill="currentColor" stroke="none"/></svg>
+        <span data-i18n="toolFrame">Frame</span>
+      </button>
+      <button type="button" class="mobile-tool-btn" id="toolBtnText" role="tab" aria-selected="false" aria-controls="sectionTypography" tabindex="-1" data-tool="text">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4V2.5h11V4M8 2.5v11M5.5 13.5h5"/></svg>
+        <span data-i18n="toolText">Text</span>
+      </button>
+      <button type="button" class="mobile-tool-btn" id="toolBtnExif" role="tab" aria-selected="false" aria-controls="mobileExifSection" tabindex="-1" data-tool="exif">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5.2A1.2 1.2 0 0 1 3.2 4h1.6l.9-1.4h4.6l.9 1.4h1.6A1.2 1.2 0 0 1 14 5.2v7.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 12.3Z"/><circle cx="8" cy="8.5" r="2.3"/></svg>
+        <span data-i18n="toolExif">EXIF</span>
+      </button>
+      <button type="button" class="mobile-tool-btn" id="toolBtnElements" role="tab" aria-selected="false" aria-controls="sectionElements" tabindex="-1" data-tool="elements">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" aria-hidden="true"><path d="M1 8s2.5-4.5 7-4.5S15 8 15 8s-2.5 4.5-7 4.5S1 8 1 8Z"/><circle cx="8" cy="8" r="2.3"/></svg>
+        <span data-i18n="toolElements">Elements</span>
+      </button>
+      <button type="button" class="mobile-tool-btn" id="toolBtnWatermark" role="tab" aria-selected="false" aria-controls="sectionWatermark" tabindex="-1" data-tool="watermark">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="1.5"/><rect x="8" y="8" width="6.5" height="6.5" rx="1"/></svg>
+        <span data-i18n="toolWatermark">Watermark</span>
+      </button>
+      <button type="button" class="mobile-tool-btn" id="toolBtnExport" role="tab" aria-selected="false" aria-controls="sectionExport" tabindex="-1" data-tool="export">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v8M5 8l3 3 3-3M2.5 12v1a.5.5 0 0 0 .5.5h10a.5.5 0 0 0 .5-.5v-1"/></svg>
+        <span data-i18n="toolExport">Export</span>
+      </button>
+    </nav>
+
     <div class="sidebar-body">
 
     <!-- ── Customize panel ─────────────────────────────────────────────────── -->
     <div class="customize-panel" id="customizePanel" aria-hidden="true" inert>
+
+      <div class="mobile-sheet-header mobile-only-sheet-header">
+        <span class="mobile-sheet-title" id="mobileMoreSheetTitle" data-i18n="mobileMoreTitle">More</span>
+        <button type="button" class="icon-btn mobile-sheet-close" id="mobileMoreCloseBtn" data-i18n="close" data-i18n-attr="title,aria-label" title="Close">×</button>
+      </div>
+
+      <div class="mobile-more-quick" id="mobileMoreQuick">
+        <div class="customize-section">
+          <div class="customize-label" data-i18n="mobileQuickActions">Quick actions</div>
+          <div class="customize-row mobile-more-quality-row" id="mobileMoreQualityRow">
+            <span class="customize-row-label" id="mobileQualityLabel" data-i18n="previewQualityTitle">Preview quality</span>
+            <div class="pill-group" id="mobileQualityPills" role="radiogroup" aria-labelledby="mobileQualityLabel">
+              <label class="pill-option"><input type="radio" name="mobilePreviewQuality" value="auto" checked><span data-i18n="previewQualityAutoShort">Auto</span></label>
+              <label class="pill-option"><input type="radio" name="mobilePreviewQuality" value="draft"><span data-i18n="previewQualityDraftShort">Draft</span></label>
+              <label class="pill-option"><input type="radio" name="mobilePreviewQuality" value="normal"><span data-i18n="previewQualityNormalShort">Normal</span></label>
+              <label class="pill-option"><input type="radio" name="mobilePreviewQuality" value="high"><span data-i18n="previewQualityHighShort">High</span></label>
+              <label class="pill-option"><input type="radio" name="mobilePreviewQuality" value="max"><span data-i18n="previewQualityMaxShort">Max</span></label>
+            </div>
+          </div>
+          <div class="mobile-more-action-row">
+            <button type="button" class="btn btn-secondary btn-sm" id="mobileMoreLangBtn"><span data-i18n="langToggle">日本語</span></button>
+            <button type="button" class="btn btn-secondary btn-sm" id="mobileMoreShareBtn" data-i18n="shareAppTitle">Share this app</button>
+            <button type="button" class="btn btn-danger btn-sm" id="mobileMoreClearBtn" data-i18n="clearAll" hidden>Clear all</button>
+          </div>
+        </div>
+        <div class="customize-sep"></div>
+      </div>
 
       <div class="customize-section">
         <div class="customize-label" data-i18n="appearance">Appearance</div>
@@ -102,9 +161,9 @@
         </div>
       </div>
 
-      <div class="customize-sep"></div>
+      <div class="customize-sep desktop-only-customize"></div>
 
-      <div class="customize-section">
+      <div class="customize-section desktop-only-customize">
         <div class="customize-label" data-i18n="layoutLabel">Layout</div>
         <div class="customize-row">
           <span class="customize-row-label" id="layoutChoiceLabel" data-i18n="sidebarLabel">Sidebar</span>
@@ -179,7 +238,7 @@
 
 
       <!-- ── Frame ─────────────────────────────────────────────────────────── -->
-      <div class="settings-section">
+      <div class="settings-section" id="sectionFrame" data-mobile-tool="frame">
         <div class="section-heading">
           <svg class="section-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="1.5" width="13" height="13" rx="1.5"/><path d="M1.5 11 5 7.5l3 3 2.5-2.5L15 12.5"/><circle cx="5.5" cy="5" r="1.5" fill="currentColor" stroke="none"/></svg>
           <span data-i18n="sectionFrame">Frame</span>
@@ -366,13 +425,13 @@
       <div class="sidebar-sep"></div>
 
       <!-- ── Film ─────────────────────────────────────────────────────────── -->
-      <div class="settings-section">
+      <div class="settings-section" id="sectionFilm" data-mobile-tool="film">
         <div class="section-heading">
           <svg class="section-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M4.5 2.5v11M11.5 2.5v11M1.5 5.5h3M1.5 8h3M1.5 10.5h3M11.5 5.5h3M11.5 8h3M11.5 10.5h3"/></svg>
           <span data-i18n="sectionFilm">Film</span>
         </div>
 
-        <div class="setting-row">
+        <div class="setting-row film-preset-row">
           <label class="setting-label" for="filmPresetSelect" id="filmPresetLabel" data-i18n="filmPreset">Preset</label>
           <div class="setting-control">
             <select id="filmPresetSelect" class="font-select" aria-labelledby="filmPresetLabel">
@@ -382,6 +441,13 @@
               <option value="classic-neg" data-i18n="filmPresetClassicNeg">Classic Neg.-like</option>
               <option value="c200" data-i18n="filmPresetC200">C200-like</option>
             </select>
+            <div class="film-preset-chips" id="filmPresetChips" role="radiogroup" aria-labelledby="filmPresetLabel">
+              <button type="button" class="film-preset-chip active" role="radio" aria-checked="true" tabindex="0" data-preset="off" data-i18n="filmPresetOff">Off</button>
+              <button type="button" class="film-preset-chip" role="radio" aria-checked="false" tabindex="-1" data-preset="pro400h" data-i18n="filmPresetPro400h">PRO 400H-like</button>
+              <button type="button" class="film-preset-chip" role="radio" aria-checked="false" tabindex="-1" data-preset="superia" data-i18n="filmPresetSuperia">Superia-like</button>
+              <button type="button" class="film-preset-chip" role="radio" aria-checked="false" tabindex="-1" data-preset="classic-neg" data-i18n="filmPresetClassicNeg">Classic Neg.-like</button>
+              <button type="button" class="film-preset-chip" role="radio" aria-checked="false" tabindex="-1" data-preset="c200" data-i18n="filmPresetC200">C200-like</button>
+            </div>
           </div>
         </div>
 
@@ -399,7 +465,7 @@
       <div class="sidebar-sep" data-frame-only></div>
 
       <!-- ── Typography ─────────────────────────────────────────────────────── -->
-      <div class="settings-section" data-frame-only>
+      <div class="settings-section" id="sectionTypography" data-mobile-tool="text" data-frame-only>
         <div class="section-heading">
           <svg class="section-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 4V2.5h12V4M8 2.5v11M5.5 13.5h5"/></svg>
           <span data-i18n="sectionTypography">Typography</span>
@@ -554,8 +620,11 @@
 
       <div class="sidebar-sep"></div>
 
+      <!-- ── Mobile EXIF dock (reparented from preview on mobile) ──────────── -->
+      <div class="settings-section mobile-exif-section" id="mobileExifSection" data-mobile-tool="exif" hidden></div>
+
       <!-- ── Elements ───────────────────────────────────────────────────────── -->
-      <div class="settings-section">
+      <div class="settings-section" id="sectionElements" data-mobile-tool="elements">
         <div class="section-heading">
           <svg class="section-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M1 8s2.5-4.5 7-4.5S15 8 15 8s-2.5 4.5-7 4.5S1 8 1 8Z"/><circle cx="8" cy="8" r="2.5"/></svg>
           <span data-i18n="sectionElements">Elements</span>
@@ -672,7 +741,7 @@
 
       <div class="sidebar-sep"></div>
 
-      <div class="settings-section">
+      <div class="settings-section" id="sectionWatermark" data-mobile-tool="watermark">
         <div class="section-heading">
           <svg class="section-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="1.5"/><rect x="8" y="8" width="6.5" height="6.5" rx="1"/></svg>
           <span id="watermarkSectionLabel" data-i18n="sectionWatermark">Watermark</span>
@@ -759,7 +828,7 @@
       <div class="sidebar-sep"></div>
 
       <!-- ── Export ────────────────────────────────────────────────────────── -->
-      <div class="settings-section">
+      <div class="settings-section" id="sectionExport" data-mobile-tool="export">
         <div class="section-heading">
           <svg class="section-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v8M5 8l3 3 3-3M2.5 12v1a.5.5 0 0 0 .5.5h10a.5.5 0 0 0 .5-.5v-1"/></svg>
           <span data-i18n="sectionExport">Export</span>
@@ -836,6 +905,14 @@
           </div>
         </div>
 
+        <div class="setting-row mobile-video-export-toggle-row" id="mobileVideoExportToggleRow">
+          <button type="button" class="btn btn-secondary btn-sm btn-full mobile-video-export-toggle" id="mobileVideoExportToggle" aria-expanded="false" aria-controls="exportVideoGroup">
+            <span data-i18n="videoExportSettings">Video export settings</span>
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+          </button>
+        </div>
+
+        <div class="export-video-group" id="exportVideoGroup">
         <!-- Video format (dynamically filled by JS) -->
         <div class="setting-row">
           <div class="setting-label" id="exportVideoFormatLabel" data-i18n="exportVideoLabel">Video</div>
@@ -896,10 +973,11 @@
             <div class="setting-hint" id="videoBitrateHint" data-i18n="videoBitrateHint">Source estimate includes audio and is capped at 80 Mbps; the encoder may vary.</div>
           </div>
         </div>
+        </div><!-- /export-video-group -->
       </div>
 
       <div class="sidebar-sep"></div>
-      <div class="oss-support">
+      <div class="oss-support desktop-only-oss">
         <a class="oss-support-link" href="https://github.com/lingmulongtai/InstaFrame" target="_blank" rel="noopener noreferrer">
           <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.67.5 12.05c0 5.1 3.3 9.42 7.88 10.94.58.1.79-.26.79-.57 0-.28-.01-1.03-.02-2.03-3.2.7-3.87-1.55-3.87-1.55-.52-1.34-1.27-1.7-1.27-1.7-1.04-.72.08-.7.08-.7 1.15.08 1.76 1.2 1.76 1.2 1.02 1.77 2.67 1.26 3.32.96.1-.75.4-1.26.72-1.55-2.56-.3-5.26-1.3-5.26-5.78 0-1.28.45-2.32 1.2-3.14-.12-.3-.52-1.5.12-3.13 0 0 .98-.32 3.2 1.2a10.9 10.9 0 0 1 5.82 0c2.21-1.53 3.2-1.2 3.2-1.2.63 1.63.23 2.83.11 3.13.75.82 1.2 1.86 1.2 3.14 0 4.5-2.7 5.47-5.28 5.76.42.37.78 1.1.78 2.21 0 1.6-.01 2.9-.01 3.29 0 .31.2.68.8.57A11.57 11.57 0 0 0 23.5 12.05C23.5 5.67 18.35.5 12 .5Z"/></svg>
           <span class="oss-support-copy">
@@ -916,13 +994,6 @@
     </div><!-- /settings-tab-panel -->
   </aside>
 
-  <!-- ─── Mobile sidebar toggle button (hidden on desktop) ───────────────── -->
-  <button id="mobileSidebarToggle" class="mobile-sidebar-toggle" aria-label="Settings">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.241-.438.613-.43.992a7.723 7.723 0 0 1 0 .255c-.008.378.137.75.43.991l1.004.827c.424.35.534.955.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.47 6.47 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.94-1.11.94h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.991a6.932 6.932 0 0 1 0-.255c.007-.38-.138-.751-.43-.992l-1.004-.827a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.086.22-.128.332-.183.582-.495.644-.869l.214-1.28Z"/><path d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"/></svg>
-  </button>
-  <!-- Mobile sidebar overlay backdrop -->
-  <div id="mobileSidebarOverlay" class="mobile-sidebar-overlay"></div>
-
   <!-- ─── Main ─────────────────────────────────────────────────────────────── -->
   <main class="main">
     <h1 class="sr-only" data-i18n="appTitleMain">InstaFrame</h1>
@@ -935,6 +1006,42 @@
         </div>
       </div>
     </header>
+
+    <!-- ─── Slim mobile top bar (hidden on desktop) ────────────────────────── -->
+    <header class="mobile-top-bar" id="mobileTopBar" hidden>
+      <div class="mobile-top-brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="mobile-top-title" data-i18n="appTitleMain">InstaFrame</span>
+      </div>
+      <div class="mobile-top-edit-left">
+        <button type="button" class="mobile-top-btn mobile-photos-trigger" id="mobilePhotosBtn" aria-expanded="false" aria-controls="photosPanel" data-i18n="imagesTitle" data-i18n-attr="aria-label,title" title="Photos">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m3 16 5-5 4 4 3-3 6 6"/><circle cx="15.5" cy="8.5" r="1.5"/></svg>
+          <span class="mobile-photos-count" id="mobilePhotosCount" aria-hidden="true">0</span>
+        </button>
+        <button type="button" class="mobile-top-btn" id="mobileUndoBtn" disabled data-i18n="undoEdit" data-i18n-attr="aria-label,title" title="Undo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+        </button>
+        <button type="button" class="mobile-top-btn" id="mobileRedoBtn" disabled data-i18n="redoEdit" data-i18n-attr="aria-label,title" title="Redo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>
+        </button>
+      </div>
+      <div class="mobile-top-right">
+        <button type="button" class="mobile-top-btn mobile-lang-btn" id="mobileLangBtn" data-i18n="langToggleTitle" data-i18n-attr="aria-label,title" title="Toggle language">EN/JA</button>
+        <button type="button" class="mobile-top-btn" id="mobileMoreBtn" aria-expanded="false" aria-controls="customizePanel" data-i18n="mobileMoreTitle" data-i18n-attr="aria-label,title" title="More">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+        </button>
+        <button type="button" class="btn btn-primary mobile-download-btn" id="mobileDownloadBtn" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14"/></svg>
+          <span id="mobileDownloadLabel" data-i18n="downloadSingle">Download</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="mobile-export-banner" id="mobileExportBanner" hidden>
+      <span class="mobile-export-banner-label" id="mobileExportBannerLabel"></span>
+      <span class="mobile-export-banner-pct" id="mobileExportBannerPct">0%</span>
+      <button type="button" class="export-progress-cancel" id="mobileCancelExportBtn" data-i18n="privacyCancel">Cancel</button>
+    </div>
 
     <!-- Live Preview + Drop Zone -->
     <div class="preview-area mobile-tab-panel" id="dropZone">
@@ -1091,11 +1198,22 @@
       </div>
     </div>
 
+    <div class="mobile-filmstrip" id="mobileFilmstrip" role="region" data-i18n="imagesTitle" data-i18n-attr="aria-label" hidden>
+      <div class="mobile-filmstrip-track" id="mobileFilmstripTrack"></div>
+      <button type="button" class="mobile-filmstrip-add" id="mobileFilmstripAddBtn" data-i18n="addMore" data-i18n-attr="aria-label,title" title="Add">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+    </div>
+
     <div class="main-resize-handle" id="mainResizeHandle" role="separator" tabindex="-1"
          aria-orientation="horizontal" aria-valuemin="200" aria-valuemax="560" aria-valuenow="374"
          data-i18n="resizePreviewPanel" data-i18n-attr="aria-label"></div>
 
     <div class="photos-panel mobile-tab-panel" id="photosPanel">
+    <div class="mobile-sheet-header mobile-photos-sheet-header">
+      <span class="mobile-sheet-title" id="mobilePhotosSheetTitle" data-i18n="imagesTitle">Photos</span>
+      <button type="button" class="icon-btn mobile-sheet-close" id="mobilePhotosCloseBtn" data-i18n="close" data-i18n-attr="title,aria-label" title="Close">×</button>
+    </div>
     <input type="file" id="mobileFileInput" multiple hidden tabindex="-1">
     <!-- Empty hint (Photos tab on mobile when no files are loaded) -->
     <div class="empty-hint" id="emptyHint">
@@ -1164,21 +1282,7 @@
 
 </div><!-- /app-shell -->
 
-<!-- ─── Mobile Tab Bar ───────────────────────────────────────────────────────── -->
-<nav class="mobile-tab-bar" id="mobileTabBar" role="tablist" data-i18n="mobileNavigation" data-i18n-attr="aria-label">
-  <button class="tab-btn active" role="tab" aria-selected="true" aria-controls="dropZone" tabindex="0" data-tab="preview" id="tabPreviewBtn">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="14" rx="2"/><path d="M3 9h18M7 21h10"/></svg>
-    <span data-i18n="tabPreview">Preview</span>
-  </button>
-  <button class="tab-btn" role="tab" aria-selected="false" aria-controls="photosPanel" tabindex="-1" data-tab="photos" id="tabPhotosBtn">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
-    <span data-i18n="tabPhotos">Photos</span>
-  </button>
-  <button class="tab-btn" role="tab" aria-selected="false" aria-controls="settingsPanel" tabindex="-1" data-tab="settings" id="tabSettingsBtn">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.241-.438.613-.43.992a7.723 7.723 0 0 1 0 .255c-.008.378.137.75.43.991l1.004.827c.424.35.534.955.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.47 6.47 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.94-1.11.94h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.991a6.932 6.932 0 0 1 0-.255c.007-.38-.138-.751-.43-.992l-1.004-.827a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.086.22-.128.332-.183.582-.495.644-.869l.214-1.28Z"/><path d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"/></svg>
-    <span data-i18n="tabSettings">Settings</span>
-  </button>
-</nav>
+<div class="mobile-sheet-backdrop" id="mobileSheetBackdrop" hidden></div>
 
 <!-- Scripts -->
 <script src="js/core-utils.js"></script>

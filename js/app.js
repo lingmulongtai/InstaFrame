@@ -89,7 +89,11 @@ const SETTINGS_HISTORY_LIMIT = 80;
 const _settingsUndoStack = [];
 const _settingsRedoStack = [];
 let _historyLocked = false;
-let _updateMobileEmptyOverlay = null; // set by setupMobileTabs, called from updateUI
+let _syncMobileEditorState = null; // set by setupMobileEditor, called from updateUI / settings sync
+let _mobileActiveTool = 'film';
+let _mobileOpenSheet = null; // null | 'photos' | 'more'
+let _mobileVideoExportManual = null; // null (auto) | true | false
+let _setDesktopCustomizeOpen = null; // set by setupCustomizePanel
 const MAX_EDITABLE_RANGE_INPUT_LENGTH = 64;
 const MAX_SOURCE_ITEMS = 50;
 const MAX_SINGLE_SOURCE_BYTES = 256 * 1024 * 1024;
@@ -289,16 +293,16 @@ function updatePreviewViewModifiedState() {
 function _syncPreviewControlAvailability() {
   const zone = document.getElementById('dropZone');
   if (!zone) return;
+  const mobile = _usesMobileLayout();
   const hasPreview = zone.classList.contains('has-preview');
   const hasVideo = hasPreview && zone.classList.contains('has-video');
   const viewModified = hasPreview && zone.classList.contains('view-modified');
-  const mobileExifOpen = _usesMobileLayout()
-    && document.getElementById('previewExifWrap')?.classList.contains('exif-open');
+  const hasSpatialToggle = hasPreview && !hasVideo && _isSpatialItem(getSelectedPreviewItem());
   const availability = [
-    ['previewHistoryWrap', hasPreview],
-    ['previewQualityWrap', hasPreview && !hasVideo],
-    ['previewExifWrap', hasPreview],
-    ['previewZoomBar', hasPreview && !mobileExifOpen],
+    ['previewHistoryWrap', hasPreview && !mobile],
+    ['previewQualityWrap', hasPreview && !hasVideo && (!mobile || hasSpatialToggle)],
+    ['previewExifWrap', hasPreview && !mobile],
+    ['previewZoomBar', hasPreview && !mobile],
     ['previewResetViewBtn', viewModified],
     ['previewVideoBar', hasVideo],
   ];
@@ -316,7 +320,9 @@ function _syncPreviewControlAvailability() {
   const fallback = hasVideo
     ? document.getElementById('videoPlayPauseBtn')
     : hasPreview
-      ? document.getElementById('previewQualityBtn')
+      ? (mobile
+          ? document.querySelector('#mobileToolStrip .mobile-tool-btn.active') || document.getElementById('mobileDownloadBtn')
+          : document.getElementById('previewQualityBtn'))
       : document.querySelector('.image-card.selected-preview .card-preview, .image-card .card-preview')
         || _getEmptyImportFocusTarget();
   fallback?.focus();
@@ -325,11 +331,19 @@ function _syncPreviewControlAvailability() {
 function updateHistoryButtons() {
   const undoBtn = document.getElementById('undoEditBtn');
   const redoBtn = document.getElementById('redoEditBtn');
+  const mobileUndoBtn = document.getElementById('mobileUndoBtn');
+  const mobileRedoBtn = document.getElementById('mobileRedoBtn');
   const active = document.activeElement;
-  if (undoBtn) undoBtn.disabled = _settingsUndoStack.length === 0;
-  if (redoBtn) redoBtn.disabled = _settingsRedoStack.length === 0;
-  if (active === undoBtn && undoBtn.disabled && redoBtn && !redoBtn.disabled) redoBtn.focus();
-  if (active === redoBtn && redoBtn.disabled && undoBtn && !undoBtn.disabled) undoBtn.focus();
+  const undoDisabled = _settingsUndoStack.length === 0;
+  const redoDisabled = _settingsRedoStack.length === 0;
+  if (undoBtn) undoBtn.disabled = undoDisabled;
+  if (redoBtn) redoBtn.disabled = redoDisabled;
+  if (mobileUndoBtn) mobileUndoBtn.disabled = undoDisabled;
+  if (mobileRedoBtn) mobileRedoBtn.disabled = redoDisabled;
+  if (active === undoBtn && undoDisabled && redoBtn && !redoDisabled) redoBtn.focus();
+  if (active === redoBtn && redoDisabled && undoBtn && !undoDisabled) undoBtn.focus();
+  if (active === mobileUndoBtn && undoDisabled && mobileRedoBtn && !redoDisabled) mobileRedoBtn.focus();
+  if (active === mobileRedoBtn && redoDisabled && mobileUndoBtn && !undoDisabled) mobileUndoBtn.focus();
 }
 
 // ─── Preview caches ───────────────────────────────────────────────────────────
@@ -725,9 +739,9 @@ let _destructiveConfirmPreviousFocus = null;
 function _syncModalBackgroundInert() {
   const modalOpen = !!document.querySelector('.map-modal.open');
   const appShell = document.querySelector('.app-shell');
-  const mobileTabBar = document.getElementById('mobileTabBar');
+  const sheetBackdrop = document.getElementById('mobileSheetBackdrop');
   if (appShell) appShell.inert = modalOpen;
-  if (mobileTabBar) mobileTabBar.inert = modalOpen;
+  if (sheetBackdrop) sheetBackdrop.inert = modalOpen;
 }
 
 function _setModalOpen(modal, open) {
@@ -741,16 +755,25 @@ function _restoreModalTriggerFocus(target) {
   if (!target?.isConnected || typeof target.focus !== 'function') return;
   const restore = () => {
     if (!target.isConnected || document.querySelector('.map-modal.open')) return;
-    let fallbackTab = null;
-    const panel = target.closest?.('.mobile-tab-panel');
-    if (_usesMobileLayout() && panel && (panel.hidden || panel.inert)) {
-      const tabBar = document.getElementById('mobileTabBar');
-      fallbackTab = [...(tabBar?.querySelectorAll('.tab-btn') || [])]
-        .find(button => button.getAttribute('aria-controls') === panel.id) || null;
-      if (fallbackTab?.dataset.tab) _setMobileTabState(tabBar, fallbackTab.dataset.tab);
+    let fallbackTarget = null;
+    if (_usesMobileLayout()) {
+      if (target.closest?.('#photosPanel')) {
+        if (_mobileOpenSheet !== 'photos') _openMobileSheet('photos', { focus: false });
+        fallbackTarget = document.getElementById('mobilePhotosBtn');
+      } else if (target.closest?.('#customizePanel')) {
+        if (_mobileOpenSheet !== 'more') _openMobileSheet('more', { focus: false });
+        fallbackTarget = document.getElementById('mobileMoreBtn');
+      } else {
+        const toolSection = target.closest?.('.settings-section[data-mobile-tool]');
+        if (toolSection?.dataset.mobileTool) {
+          if (_mobileOpenSheet) _closeMobileSheet({ restoreFocus: false });
+          _setMobileTool(toolSection.dataset.mobileTool);
+          fallbackTarget = document.querySelector(`#mobileToolStrip .mobile-tool-btn[data-tool="${toolSection.dataset.mobileTool}"]`);
+        }
+      }
     }
     target.focus();
-    if (document.activeElement !== target && fallbackTab?.getClientRects().length) fallbackTab.focus();
+    if (document.activeElement !== target && fallbackTarget?.getClientRects().length) fallbackTarget.focus();
   };
   restore();
   if (document.activeElement !== target) requestAnimationFrame(restore);
@@ -2757,6 +2780,7 @@ function _startVideoThumbnail(item, { reportFailure = true } = {}) {
       }
       item.thumbnailOverlayKey = overlayKey;
       _refreshVideoThumbnail(item);
+      _refreshMobileFilmstripThumb(item);
     } finally {
       if (!thumbnailCommitted && thumbnailCanvas) {
         thumbnailCanvas.width = 0;
@@ -3124,19 +3148,22 @@ async function clearAllItems(skipConfirm = false) {
 }
 
 function _getEmptyImportFocusTarget() {
-  const mobilePhotosTab = _usesMobileLayout()
-    && document.body.getAttribute('data-mobile-tab') === 'photos';
-  return mobilePhotosTab
+  const mobilePhotosOpen = _usesMobileLayout() && _mobileOpenSheet === 'photos';
+  return mobilePhotosOpen
     ? document.getElementById('mobileAddBtn')
     : document.getElementById('fileInput');
 }
 
 function _getLoadedMediaFocusTarget() {
-  const mobilePreviewTab = _usesMobileLayout()
-    && document.body.getAttribute('data-mobile-tab') === 'preview';
-  if (mobilePreviewTab) {
+  if (_usesMobileLayout()) {
+    if (_mobileOpenSheet === 'photos') {
+      return document.querySelector('.image-card.selected-preview .card-preview, .image-card .card-preview')
+        || document.getElementById('mobilePhotosCloseBtn');
+    }
     const hasVideo = document.getElementById('dropZone')?.classList.contains('has-video');
-    return document.getElementById(hasVideo ? 'videoPlayPauseBtn' : 'previewQualityBtn');
+    if (hasVideo) return document.getElementById('videoPlayPauseBtn');
+    return document.querySelector('#mobileToolStrip .mobile-tool-btn.active')
+      || document.getElementById('mobileDownloadBtn');
   }
   return document.querySelector('.image-card.selected-preview .card-preview, .image-card .card-preview');
 }
@@ -4147,6 +4174,7 @@ function restoreSettings() {
     const preset = typeof FilmLook !== 'undefined' ? FilmLook.normalizePresetId(saved.filmPreset) : 'off';
     const el = document.getElementById('filmPresetSelect');
     if (el) el.value = preset;
+    _syncFilmPresetChips(preset);
     const strengthRow = document.getElementById('filmStrengthRow');
     if (strengthRow) strengthRow.classList.toggle('is-hidden', preset === 'off');
   }
@@ -4248,6 +4276,18 @@ function markDoneItemsPending() {
   markItemsPending();
 }
 
+function _syncFilmPresetChips(preset, { focus = false } = {}) {
+  const normalized = typeof FilmLook !== 'undefined' ? FilmLook.normalizePresetId(preset) : 'off';
+  const chips = document.querySelectorAll('#filmPresetChips .film-preset-chip');
+  chips.forEach(chip => {
+    const active = chip.dataset.preset === normalized;
+    chip.classList.toggle('active', active);
+    chip.setAttribute('aria-checked', String(active));
+    chip.tabIndex = active ? 0 : -1;
+    if (active && focus) chip.focus();
+  });
+}
+
 function _syncFrameBackgroundControls(mode) {
   const isFrameless = mode === 'none';
   document.getElementById('sidebarScroll').classList.toggle('frame-disabled', isFrameless);
@@ -4255,6 +4295,13 @@ function _syncFrameBackgroundControls(mode) {
   document.getElementById('blurOptionsRow').classList.toggle('is-hidden', mode !== 'blur');
   const isDark = mode === 'color' && FrameEngine.isColorDark(state.settings.frameColor);
   document.getElementById('livePreviewCanvas').classList.toggle('frame-dark', isDark);
+  const textToolBtn = document.getElementById('toolBtnText');
+  if (textToolBtn) {
+    textToolBtn.disabled = isFrameless;
+    if (isFrameless && _mobileActiveTool === 'text') {
+      _setMobileTool('frame');
+    }
+  }
 }
 
 let _watermarkLoad = null;
@@ -4333,6 +4380,7 @@ function applySettings(options = {}) {
   state.settings.filmPreset = typeof FilmLook !== 'undefined'
     ? FilmLook.normalizePresetId(filmPresetRaw)
     : 'off';
+  _syncFilmPresetChips(state.settings.filmPreset);
   const filmStrengthRaw = document.getElementById('filmStrengthRange')?.value ?? '100';
   state.settings.filmStrength = typeof FilmLook !== 'undefined'
     ? FilmLook.normalizeStrength(filmStrengthRaw)
@@ -4534,6 +4582,7 @@ function _syncDomWithStateSettings() {
   const filmStrength = typeof FilmLook !== 'undefined' ? FilmLook.normalizeStrength(s.filmStrength) : 100;
   const filmPresetEl = document.getElementById('filmPresetSelect');
   if (filmPresetEl) filmPresetEl.value = filmPreset;
+  _syncFilmPresetChips(filmPreset);
   setVal('filmStrengthRange', filmStrength);
   setText('filmStrengthVal', filmStrength + '%');
   const filmStrengthRow = document.getElementById('filmStrengthRow');
@@ -4649,14 +4698,17 @@ function toggleLiveExifPanel() {
 function setLiveExifPanelOpen(open) {
   const wrap = document.getElementById('previewExifWrap');
   if (!wrap) return;
-  wrap.classList.toggle('exif-open', open);
-  document.querySelector('.preview-exif-drawer-header')?.setAttribute('aria-expanded', String(open));
+  const dockedMobile = _usesMobileLayout()
+    && !!document.getElementById('mobileExifSection')?.contains(document.getElementById('previewExifDrawer'));
+  const effectiveOpen = dockedMobile ? true : open;
+  wrap.classList.toggle('exif-open', effectiveOpen);
+  document.querySelector('.preview-exif-drawer-header')?.setAttribute('aria-expanded', String(effectiveOpen));
   const content = document.getElementById('previewExifContent');
   if (content) {
-    content.inert = !open;
-    content.setAttribute('aria-hidden', String(!open));
+    content.inert = !effectiveOpen;
+    content.setAttribute('aria-hidden', String(!effectiveOpen));
   }
-  if (open) updateLiveExifPanel();
+  if (effectiveOpen) updateLiveExifPanel();
   _syncPreviewControlAvailability();
 }
 
@@ -5645,15 +5697,12 @@ function selectItem(id, { switchMobileTab = true } = {}) {
     el.classList.add('selected-preview');
     el.querySelector('.card-preview')?.setAttribute('aria-pressed', 'true');
   }
-  // On mobile: auto-switch to preview tab so user can see the result
-  if (switchMobileTab && _usesMobileLayout()) {
-    document.body.setAttribute('data-mobile-tab', 'preview');
-    _setMobileTabState(document.getElementById('mobileTabBar'), 'preview');
-    // The Photos panel becomes inert immediately. Wait for the newly selected
-    // photo/video preview to expose the matching visible control before moving
-    // focus, rather than leaving focus on the now-hidden card.
+  // On mobile: close the Photos sheet when choosing a photo so the pinned preview stays unobstructed
+  if (switchMobileTab && _usesMobileLayout() && _mobileOpenSheet === 'photos') {
+    _closeMobileSheet({ restoreFocus: false });
     _queueLoadedMediaFocus();
   }
+  _syncMobileFilmstripSelection();
   updateLiveExifPanel();
   updateOutputEstimates();
   scheduleLivePreview();
@@ -5860,10 +5909,36 @@ async function _decodePreviewImage(item, signal, retainUncached) {
   return img;
 }
 
+function _getPreviewStagePadding() {
+  return _usesMobileLayout() ? 16 : 40;
+}
+
+function _refitLivePreviewCanvas() {
+  const pane = document.getElementById('dropZone');
+  const canvas = document.getElementById('livePreviewCanvas');
+  if (!pane || !canvas || !pane.classList.contains('has-preview')) return;
+  if (canvas.style.display === 'none' || !canvas.width || !canvas.height) return;
+  const compW = Number(canvas.dataset.compositionWidth) || canvas.width;
+  const compH = Number(canvas.dataset.compositionHeight) || canvas.height;
+  if (!(compW > 0 && compH > 0)) return;
+  const pad = _getPreviewStagePadding();
+  const areaW = Math.max(pane.clientWidth - pad, 80);
+  const areaH = Math.max(pane.clientHeight - pad, 60);
+  const ratio = compH / compW;
+  let dispW = Math.min(areaW, Math.round(areaH / ratio));
+  let dispH = Math.round(dispW * ratio);
+  if (dispH > areaH) { dispH = areaH; dispW = Math.round(areaH / ratio); }
+  dispW = Math.max(dispW, 80);
+  dispH = Math.max(dispH, 60);
+  canvas.style.width = dispW + 'px';
+  canvas.style.height = dispH + 'px';
+}
+
 /** Draw a rendered frame canvas into the live-preview canvas, DPR-aware. */
 function _drawFrameToCanvas(canvas, pane, emptyEl, src, { interactive = false } = {}) {
-  const areaW = Math.max(pane.clientWidth  - 40, 80);
-  const areaH = Math.max(pane.clientHeight - 40, 60);
+  const pad = _getPreviewStagePadding();
+  const areaW = Math.max(pane.clientWidth  - pad, 80);
+  const areaH = Math.max(pane.clientHeight - pad, 60);
   const ratio = src.height / src.width;
 
   let dispW = Math.min(areaW, Math.round(areaH / ratio));
@@ -6241,8 +6316,9 @@ function _drawLiveVideoFrame(item, video, canvas, pane) {
     video.videoWidth, video.videoHeight, effectiveSettings, item.exif || {}
   );
 
-  const areaW = Math.max(pane.clientWidth  - 40, 80);
-  const areaH = Math.max(pane.clientHeight - 40, 60);
+  const pad = _getPreviewStagePadding();
+  const areaW = Math.max(pane.clientWidth  - pad, 80);
+  const areaH = Math.max(pane.clientHeight - pad, 60);
   const ratio = layout.canvasH / layout.canvasW;
 
   let dispW = Math.min(areaW, Math.round(areaH / ratio));
@@ -6256,6 +6332,8 @@ function _drawLiveVideoFrame(item, video, canvas, pane) {
   const targetW = Math.round(dispW * backingScale);
   const targetH = Math.round(dispH * backingScale);
 
+  canvas.dataset.compositionWidth = String(layout.canvasW);
+  canvas.dataset.compositionHeight = String(layout.canvasH);
   if (canvas.width !== targetW || canvas.height !== targetH) {
     _resizeCanvasBackingStore(canvas, targetW, targetH);
     canvas.style.width  = dispW + 'px';
@@ -6709,6 +6787,9 @@ function _compactCardPhotoThumbnail(card, thumbnail) {
     thumbnail.style.display = 'none';
     _releaseCardThumbnailUrl(card);
     thumbnail.removeAttribute('src');
+    const itemId = Number(card.id.replace(/^item-/, ''));
+    const matched = state.items.find(candidate => candidate.id === itemId);
+    if (matched) _refreshMobileFilmstripThumb(matched);
   } catch (_) {
     _discardCardPhotoThumbnail(card, thumbnail, canvas);
   }
@@ -6910,6 +6991,7 @@ function renderItem(item) {
 
   grid.appendChild(card);
   if (!item.isVideo) _startPhotoThumbnail(item);
+  _syncMobileFilmstrip();
 }
 
 function updateItemStatus(item) {
@@ -6954,6 +7036,7 @@ function updateItemStatus(item) {
           : `status${capitalize(item.status)}`;
     text.textContent = t(statusKey);
   }
+  _refreshMobileFilmstripThumb(item);
 }
 
 function _canExportItem(item) {
@@ -7030,6 +7113,7 @@ function updateItemPreview(item) {
     // Download stays actionable when this browser can generate the item.
     if (dlBtn) dlBtn.disabled = item.status === 'processing' || !_canExportItem(item);
   }
+  _refreshMobileFilmstripThumb(item);
 }
 
 function updateImageCounter() {
@@ -7038,6 +7122,14 @@ function updateImageCounter() {
   const status = document.getElementById('imageCounterStatus');
   if (visual) visual.textContent = count ? String(count) : '';
   if (status) status.textContent = count ? tf('imageCount', { count }) : '';
+  const mobileCount = document.getElementById('mobilePhotosCount');
+  if (mobileCount) mobileCount.textContent = String(count);
+  const mobilePhotosBtn = document.getElementById('mobilePhotosBtn');
+  if (mobilePhotosBtn) {
+    const label = tf('mobilePhotosCountLabel', { count });
+    mobilePhotosBtn.setAttribute('aria-label', label);
+    mobilePhotosBtn.title = label;
+  }
 }
 
 // The empty-state sample print mirrors the main frame settings, so the look
@@ -7224,8 +7316,11 @@ function _showLayoutIssues(issues = []) {
 
 // One item downloads as its own file; several are packed into a ZIP.
 function _syncDownloadAllLabel() {
+  const text = state.items.length > 1 ? t('downloadAllZip') : t('downloadSingle');
   const label = document.getElementById('downloadAllLabel');
-  if (label) label.textContent = state.items.length > 1 ? t('downloadAllZip') : t('downloadSingle');
+  if (label) label.textContent = text;
+  const mobileLabel = document.getElementById('mobileDownloadLabel');
+  if (mobileLabel) mobileLabel.textContent = text;
 }
 
 function updateUI() {
@@ -7247,15 +7342,25 @@ function updateUI() {
   }
   const exifWrap = document.getElementById('previewExifWrap');
   if (exifWrap) {
-    exifWrap.inert = !hasItems;
-    exifWrap.setAttribute('aria-hidden', String(!hasItems));
+    const exifAvailable = hasItems && !_usesMobileLayout();
+    exifWrap.inert = !exifAvailable;
+    exifWrap.setAttribute('aria-hidden', String(!exifAvailable));
   }
 
   const dlBtn   = document.getElementById('downloadAllBtn');
   const clrBtn  = document.getElementById('clearAllBtn');
+  const mobileDlBtn = document.getElementById('mobileDownloadBtn');
+  const mobileClrBtn = document.getElementById('mobileMoreClearBtn');
 
-  if (dlBtn)   dlBtn.disabled   = _globalExportBusy || hasPendingImports || !hasExportableItems;
-  if (clrBtn)  clrBtn.disabled  = _globalExportBusy || !hasWorkspaceItems;
+  const downloadDisabled = _globalExportBusy || hasPendingImports || !hasExportableItems;
+  const clearDisabled = _globalExportBusy || !hasWorkspaceItems;
+  if (dlBtn)   dlBtn.disabled   = downloadDisabled;
+  if (clrBtn)  clrBtn.disabled  = clearDisabled;
+  if (mobileDlBtn) mobileDlBtn.disabled = downloadDisabled;
+  if (mobileClrBtn) {
+    mobileClrBtn.hidden = !hasWorkspaceItems;
+    mobileClrBtn.disabled = clearDisabled;
+  }
   updateImageCounter();
   _syncDownloadAllLabel();
   updateOutputEstimates();
@@ -7271,9 +7376,13 @@ function updateUI() {
     resizeHandle.tabIndex = hasItems && !_usesMobileLayout() ? 0 : -1;
   }
 
-  // Update mobile tap-to-import overlay
-  if (typeof _updateMobileEmptyOverlay === 'function') {
-    _updateMobileEmptyOverlay();
+  if (!hasWorkspaceItems && _mobileOpenSheet === 'photos') {
+    _closeMobileSheet({ restoreFocus: false });
+  }
+  _syncMobileVideoExportVisibility();
+  _syncMobileFilmstrip();
+  if (typeof _syncMobileEditorState === 'function') {
+    _syncMobileEditorState();
   }
 
   // If no items, reset the drop zone to its empty/clickable state
@@ -7315,9 +7424,15 @@ function setGlobalBusy(busy) {
     if (activeElement && activeElement !== document.body) _exportProgressPreviousFocus = activeElement;
   }
   const hasExportableItems = _hasExportableItems();
-  document.getElementById('downloadAllBtn').disabled = busy || _reservedImportItems > 0 || !hasExportableItems;
+  const downloadDisabled = busy || _reservedImportItems > 0 || !hasExportableItems;
+  const clearDisabled = busy || state.items.length === 0;
+  document.getElementById('downloadAllBtn').disabled = downloadDisabled;
+  const mobileDlBtn = document.getElementById('mobileDownloadBtn');
+  if (mobileDlBtn) mobileDlBtn.disabled = downloadDisabled;
   const clrBtn = document.getElementById('clearAllBtn');
-  if (clrBtn) clrBtn.disabled = busy || state.items.length === 0;
+  if (clrBtn) clrBtn.disabled = clearDisabled;
+  const mobileClrBtn = document.getElementById('mobileMoreClearBtn');
+  if (mobileClrBtn) mobileClrBtn.disabled = clearDisabled;
   state.items.forEach(item => {
     const itemDownload = document.getElementById(`dl-btn-${item.id}`);
     if (itemDownload) itemDownload.disabled = busy || item.status === 'processing' || !_canExportItem(item);
@@ -7341,29 +7456,46 @@ function showProgress(label, pct) {
   const cancelBtn = document.getElementById('cancelExportBtn');
   if (cancelBtn) cancelBtn.style.display = '';
   const p = Math.max(0, Math.min(1, pct));
-  fill.style.width   = Math.round(p * 100) + '%';
+  const pctText = Math.round(p * 100) + '%';
+  fill.style.width = pctText;
   const meter = document.getElementById('exportProgressMeter');
   meter?.setAttribute('aria-valuenow', String(Math.round(p * 100)));
-  meter?.setAttribute('aria-valuetext', `${Math.round(p * 100)}% — ${label}`);
-  lbl.textContent    = label;
-  if (pctEl) pctEl.textContent = Math.round(p * 100) + '%';
+  meter?.setAttribute('aria-valuetext', `${pctText} — ${label}`);
+  lbl.textContent = label;
+  if (pctEl) pctEl.textContent = pctText;
+  const mobileBanner = document.getElementById('mobileExportBanner');
+  const mobileLabel = document.getElementById('mobileExportBannerLabel');
+  const mobilePct = document.getElementById('mobileExportBannerPct');
+  const mobileCancelBtn = document.getElementById('mobileCancelExportBtn');
+  const showMobileBanner = _usesMobileLayout() && _mobileOpenSheet !== 'photos';
+  if (mobileBanner) mobileBanner.hidden = !showMobileBanner;
+  if (mobileLabel) mobileLabel.textContent = label;
+  if (mobilePct) mobilePct.textContent = pctText;
   const decile = Math.floor(p * 10);
   if (decile !== _lastProgressAnnouncement) {
     _lastProgressAnnouncement = decile;
     const status = document.getElementById('exportProgressStatus');
-    if (status) status.textContent = `${Math.round(p * 100)}% — ${label}`;
+    if (status) status.textContent = `${pctText} — ${label}`;
   }
-  if (wasHidden) cancelBtn?.focus();
+  if (wasHidden) {
+    if (showMobileBanner && mobileCancelBtn) mobileCancelBtn.focus();
+    else cancelBtn?.focus();
+  }
 }
 
 function hideProgress() {
   const wrap = document.getElementById('exportProgress');
   const cancelBtn = document.getElementById('cancelExportBtn');
+  const mobileBanner = document.getElementById('mobileExportBanner');
+  const mobileCancelBtn = document.getElementById('mobileCancelExportBtn');
   const activeElement = document.activeElement;
   const shouldRestoreFocus = activeElement === document.body
     || activeElement === cancelBtn
-    || wrap?.contains(activeElement);
+    || activeElement === mobileCancelBtn
+    || wrap?.contains(activeElement)
+    || mobileBanner?.contains(activeElement);
   setVisible(wrap, false);
+  if (mobileBanner) mobileBanner.hidden = true;
   document.getElementById('imageSection')?.setAttribute('aria-busy', 'false');
   if (cancelBtn) cancelBtn.style.display = 'none';
   const previousFocus = _exportProgressPreviousFocus;
@@ -8147,9 +8279,31 @@ function setupSettingsListeners() {
   const blurStyleEl = document.getElementById('blurStyleSelect');
   if (blurStyleEl) blurStyleEl.addEventListener('change', applySettings);
 
-  // Film preset selector and strength slider
+  // Film preset selector, mobile chips, and strength slider
   const filmPresetEl = document.getElementById('filmPresetSelect');
   if (filmPresetEl) filmPresetEl.addEventListener('change', applySettings);
+  const filmChips = [...document.querySelectorAll('#filmPresetChips .film-preset-chip')];
+  const selectFilmChip = (chip, { focus = false } = {}) => {
+    const preset = chip?.dataset.preset || 'off';
+    if (filmPresetEl) filmPresetEl.value = preset;
+    _syncFilmPresetChips(preset, { focus });
+    applySettings();
+  };
+  filmChips.forEach((chip, index) => {
+    chip.addEventListener('click', () => selectFilmChip(chip));
+    chip.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      let nextIndex = index;
+      if (event.key === 'Home') nextIndex = 0;
+      else if (event.key === 'End') nextIndex = filmChips.length - 1;
+      else {
+        const direction = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : -1;
+        nextIndex = (index + direction + filmChips.length) % filmChips.length;
+      }
+      selectFilmChip(filmChips[nextIndex], { focus: true });
+    });
+  });
   bindRangeControl(
     'filmStrengthRange', 'filmStrengthVal', v => v + '%',
     (_value, options) => applySettings(options), '%', commitVisualRange
@@ -8291,6 +8445,8 @@ function setupSettingsListeners() {
 function setupHistoryControls() {
   document.getElementById('undoEditBtn')?.addEventListener('click', undoSettings);
   document.getElementById('redoEditBtn')?.addEventListener('click', redoSettings);
+  document.getElementById('mobileUndoBtn')?.addEventListener('click', undoSettings);
+  document.getElementById('mobileRedoBtn')?.addEventListener('click', redoSettings);
   updateHistoryButtons();
 }
 
@@ -8539,6 +8695,12 @@ function setupPreviewQuality() {
       closePopup();
     }
   });
+  document.querySelectorAll('input[name="mobilePreviewQuality"]').forEach(radio => {
+    radio.addEventListener('change', () => {
+      if (!radio.checked) return;
+      setPreviewQuality(radio.value, { schedule: true });
+    });
+  });
   document.addEventListener('instaframe:languagechange', refreshPreviewQualityTranslation);
 }
 
@@ -8547,6 +8709,9 @@ function _applyQualitySelection(q, popup, label) {
     const selected = o.dataset.q === q;
     o.classList.toggle('active', selected);
     o.setAttribute('aria-checked', String(selected));
+  });
+  document.querySelectorAll('input[name="mobilePreviewQuality"]').forEach(radio => {
+    radio.checked = radio.value === q;
   });
   const translatedValue = t(QUALITY_I18N_KEYS[q] || QUALITY_I18N_KEYS.auto);
   if (label) label.textContent = translatedValue;
@@ -8717,7 +8882,12 @@ function setupCustomizePanel() {
   const scroll = document.getElementById('sidebarScroll');
   if (!btn || !panel || !scroll) return;
 
-  const setOpen = open => {
+  const setOpen = (open, { focus = true } = {}) => {
+    if (_usesMobileLayout()) {
+      if (open) _openMobileSheet('more', { focus });
+      else if (_mobileOpenSheet === 'more') _closeMobileSheet({ restoreFocus: focus });
+      return;
+    }
     panel.classList.toggle('panel-open', open);
     scroll.classList.toggle('panel-open', open);
     btn.classList.toggle('active', open);
@@ -8726,8 +8896,9 @@ function setupCustomizePanel() {
     panel.setAttribute('aria-hidden', String(!open));
     scroll.inert = open;
     scroll.setAttribute('aria-hidden', String(open));
-    if (open) panel.querySelector('input, button, select, a')?.focus();
+    if (open && focus) panel.querySelector('input, button, select, a')?.focus();
   };
+  _setDesktopCustomizeOpen = setOpen;
 
   // Toggle panel visibility — class-based so CSS transitions run
   btn.addEventListener('click', () => {
@@ -8737,8 +8908,12 @@ function setupCustomizePanel() {
   panel.addEventListener('keydown', event => {
     if (event.key !== 'Escape') return;
     event.preventDefault();
-    setOpen(false);
-    btn.focus();
+    if (_usesMobileLayout()) {
+      _closeMobileSheet({ restoreFocus: true });
+    } else {
+      setOpen(false);
+      btn.focus();
+    }
   });
 
   const prefs = loadPrefs();
@@ -8822,209 +8997,511 @@ function setupCustomizePanel() {
 
 }
 
-// ─── Mobile Tab Bar ───────────────────────────────────────────────────────────
-function _syncMobileTabPanels(tabBar, tab, mobile) {
-  if (!tabBar) return;
-  tabBar.querySelectorAll('.tab-btn').forEach(btn => {
-    const panel = document.getElementById(btn.getAttribute('aria-controls'));
-    if (!panel) return;
-    const selected = btn.dataset.tab === tab;
-    panel.hidden = mobile && !selected;
-    panel.inert = mobile && !selected;
-    if (mobile) {
-      panel.setAttribute('role', 'tabpanel');
-      panel.setAttribute('aria-labelledby', btn.id);
-      panel.setAttribute('aria-hidden', String(!selected));
-    } else {
-      panel.removeAttribute('role');
-      panel.removeAttribute('aria-labelledby');
-      panel.removeAttribute('aria-hidden');
+// ─── Mobile Editor (pinned preview, tool dock, filmstrip, sheets) ─────────────
+function _syncMobileVideoExportVisibility() {
+  const group = document.getElementById('exportVideoGroup');
+  const toggle = document.getElementById('mobileVideoExportToggle');
+  if (!group || !toggle) return;
+  const hasVideo = state.items.some(item => item.isVideo);
+  const expanded = _mobileVideoExportManual === null ? hasVideo : _mobileVideoExportManual;
+  group.classList.toggle('is-expanded', expanded);
+  toggle.setAttribute('aria-expanded', String(expanded));
+}
+
+function _releaseMobileFilmstripResources() {
+  const track = document.getElementById('mobileFilmstripTrack');
+  if (!track) return;
+  track.querySelectorAll('canvas').forEach(canvas => {
+    canvas.width = 0;
+    canvas.height = 0;
+  });
+  track.innerHTML = '';
+}
+
+function _refreshMobileFilmstripThumb(item) {
+  if (!item) return;
+  const btn = document.getElementById(`filmstrip-item-${item.id}`);
+  if (!btn) return;
+  btn.classList.toggle('has-error', item.status === 'error');
+  const card = document.getElementById(`item-${item.id}`);
+  const src = card?.querySelector('canvas.thumb-framed')
+    || card?.querySelector('canvas.thumb-source')
+    || card?.querySelector('img.thumb-orig');
+  const thumbCanvas = btn.querySelector('canvas');
+  if (!thumbCanvas || !src) return;
+  const srcW = src.naturalWidth || src.width || 0;
+  const srcH = src.naturalHeight || src.height || 0;
+  if (!(srcW > 0 && srcH > 0)) return;
+  const size = 88;
+  if (thumbCanvas.width !== size || thumbCanvas.height !== size) {
+    thumbCanvas.width = size;
+    thumbCanvas.height = size;
+  }
+  const ctx = thumbCanvas.getContext('2d');
+  if (!ctx) return;
+  const scale = Math.max(size / srcW, size / srcH);
+  const drawW = srcW * scale;
+  const drawH = srcH * scale;
+  const drawX = (size - drawW) / 2;
+  const drawY = (size - drawH) / 2;
+  try {
+    ctx.clearRect(0, 0, size, size);
+    ctx.drawImage(src, drawX, drawY, drawW, drawH);
+  } catch (_) { /* source may not be ready yet */ }
+}
+
+function _syncMobileFilmstripSelection() {
+  const track = document.getElementById('mobileFilmstripTrack');
+  if (!track) return;
+  const selectedId = state.selectedItemId ?? state.items[0]?.id ?? null;
+  let activeBtn = null;
+  track.querySelectorAll('.mobile-filmstrip-thumb').forEach(btn => {
+    const active = Number(btn.dataset.itemId) === selectedId;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+    if (active) activeBtn = btn;
+  });
+  if (activeBtn && _usesMobileLayout()) {
+    activeBtn.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+  }
+}
+
+function _syncMobileFilmstrip() {
+  const strip = document.getElementById('mobileFilmstrip');
+  const track = document.getElementById('mobileFilmstripTrack');
+  if (!strip || !track) return;
+  const show = _usesMobileLayout() && state.items.length > 1;
+  strip.hidden = !show;
+  const itemIds = new Set(state.items.map(item => String(item.id)));
+  [...track.children].forEach(child => {
+    if (!itemIds.has(child.dataset.itemId)) {
+      child.querySelectorAll('canvas').forEach(canvas => { canvas.width = 0; canvas.height = 0; });
+      child.remove();
     }
+  });
+  if (!state.items.length) return;
+  const selectedId = state.selectedItemId ?? state.items[0]?.id ?? null;
+  state.items.forEach(item => {
+    let btn = document.getElementById(`filmstrip-item-${item.id}`);
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mobile-filmstrip-thumb';
+      btn.id = `filmstrip-item-${item.id}`;
+      btn.dataset.itemId = String(item.id);
+      const thumbCanvas = document.createElement('canvas');
+      thumbCanvas.width = 88;
+      thumbCanvas.height = 88;
+      btn.appendChild(thumbCanvas);
+      if (item.isVideo) {
+        const badge = document.createElement('span');
+        badge.className = 'mobile-filmstrip-badge';
+        badge.setAttribute('aria-hidden', 'true');
+        badge.textContent = '▶';
+        btn.appendChild(badge);
+      }
+      btn.addEventListener('click', () => {
+        if (item.status === 'error') {
+          selectItem(item.id, { switchMobileTab: false });
+          _openMobileSheet('photos');
+        } else {
+          selectItem(item.id, { switchMobileTab: false });
+        }
+      });
+      track.appendChild(btn);
+    }
+    btn.setAttribute('aria-label', tf('selectPreview', { name: item.file.name }));
+    btn.classList.toggle('active', item.id === selectedId);
+    btn.classList.toggle('has-error', item.status === 'error');
+    btn.setAttribute('aria-pressed', String(item.id === selectedId));
+    _refreshMobileFilmstripThumb(item);
   });
 }
 
-function _setMobileTabState(tabBar, tab) {
-  if (!tabBar) return;
-  document.body.setAttribute('data-mobile-tab', tab);
-  tabBar.querySelectorAll('.tab-btn').forEach(btn => {
-    const selected = btn.dataset.tab === tab;
+function _syncExifDrawerLocation() {
+  const drawer = document.getElementById('previewExifDrawer');
+  const desktopWrap = document.getElementById('previewExifWrap');
+  const mobileSlot = document.getElementById('mobileExifSection');
+  if (!drawer || !desktopWrap || !mobileSlot) return;
+  const mobile = _usesMobileLayout();
+  if (mobile) {
+    if (drawer.parentElement !== mobileSlot) {
+      mobileSlot.appendChild(drawer);
+    }
+    const content = document.getElementById('previewExifContent');
+    if (content) {
+      content.inert = false;
+      content.setAttribute('aria-hidden', 'false');
+    }
+    updateLiveExifPanel();
+  } else {
+    if (drawer.parentElement !== desktopWrap) {
+      desktopWrap.appendChild(drawer);
+      const desktopOpen = loadPrefs().exifEditorOpen !== false;
+      setLiveExifPanelOpen(desktopOpen);
+    }
+  }
+}
+
+function _setMobileTool(tool, { focus = false } = {}) {
+  const strip = document.getElementById('mobileToolStrip');
+  if (!strip) return;
+  let targetTool = tool || 'film';
+  if (targetTool === 'text' && state.settings.frameBackground === 'none') {
+    targetTool = 'frame';
+  }
+  const buttons = [...strip.querySelectorAll('.mobile-tool-btn')];
+  const matched = buttons.find(btn => btn.dataset.tool === targetTool && !btn.disabled)
+    || buttons.find(btn => !btn.disabled);
+  if (!matched) return;
+  _mobileActiveTool = matched.dataset.tool;
+  document.body.setAttribute('data-mobile-tool', _mobileActiveTool);
+  buttons.forEach(btn => {
+    const selected = btn === matched;
     btn.classList.toggle('active', selected);
     btn.setAttribute('aria-selected', String(selected));
     btn.tabIndex = selected ? 0 : -1;
+    if (selected && focus) btn.focus();
   });
-  _syncMobileTabPanels(tabBar, tab, _usesMobileLayout());
+  const scroll = document.getElementById('sidebarScroll');
+  if (scroll) scroll.scrollTop = 0;
+  if (_mobileActiveTool === 'exif') updateLiveExifPanel();
+  _syncMobileWorkspaceA11y();
 }
 
-function setupMobileTabs() {
-  const tabBar = document.getElementById('mobileTabBar');
-  if (!tabBar) return;
+function _syncMobileWorkspaceA11y() {
+  const mobile = _usesMobileLayout();
+  const hasItems = state.items.length > 0 || _reservedImportItems > 0;
+  const topBar = document.getElementById('mobileTopBar');
+  const toolStrip = document.getElementById('mobileToolStrip');
+  const scroll = document.getElementById('sidebarScroll');
+  const photosPanel = document.getElementById('photosPanel');
+  const customizePanel = document.getElementById('customizePanel');
+  const sidebar = document.querySelector('.sidebar');
+  const mainEl = document.querySelector('.main');
+  const dropZone = document.getElementById('dropZone');
+  const filmstrip = document.getElementById('mobileFilmstrip');
+  const backdrop = document.getElementById('mobileSheetBackdrop');
+
+  if (topBar) topBar.hidden = !mobile;
+  if (toolStrip) toolStrip.hidden = !(mobile && hasItems);
+
+  const sections = [...document.querySelectorAll('#sidebarScroll > .settings-section[data-mobile-tool]')];
+  if (!mobile) {
+    if (backdrop) backdrop.hidden = true;
+    if (sidebar) sidebar.inert = false;
+    if (mainEl) mainEl.inert = false;
+    if (topBar) topBar.inert = false;
+    if (dropZone) { dropZone.hidden = false; dropZone.inert = false; }
+    if (filmstrip) filmstrip.inert = false;
+    if (toolStrip) toolStrip.inert = false;
+    if (photosPanel) {
+      photosPanel.hidden = false;
+      photosPanel.inert = false;
+      photosPanel.removeAttribute('aria-hidden');
+      photosPanel.removeAttribute('role');
+      photosPanel.removeAttribute('aria-labelledby');
+    }
+    const desktopCustomizeOpen = !!customizePanel?.classList.contains('panel-open');
+    if (scroll) {
+      scroll.inert = desktopCustomizeOpen;
+      scroll.setAttribute('aria-hidden', String(desktopCustomizeOpen));
+    }
+    sections.forEach(section => {
+      const isMobileOnly = section.id === 'mobileExifSection';
+      section.hidden = isMobileOnly;
+      section.inert = isMobileOnly;
+      section.removeAttribute('role');
+      section.removeAttribute('aria-labelledby');
+      section.removeAttribute('aria-hidden');
+    });
+    return;
+  }
+
+  const sheet = _mobileOpenSheet;
+  const photosOpen = sheet === 'photos';
+  const moreOpen = sheet === 'more';
+
+  if (backdrop) backdrop.hidden = !sheet;
+  if (mainEl) mainEl.inert = moreOpen;
+  if (sidebar) sidebar.inert = photosOpen;
+  if (topBar) topBar.inert = photosOpen || moreOpen;
+  if (dropZone) {
+    dropZone.hidden = false;
+    dropZone.inert = photosOpen || moreOpen;
+  }
+  if (filmstrip) filmstrip.inert = photosOpen || moreOpen;
+  if (toolStrip) toolStrip.inert = !hasItems || photosOpen || moreOpen;
+  if (scroll) {
+    const scrollInactive = !hasItems || photosOpen || moreOpen;
+    scroll.inert = scrollInactive;
+    scroll.setAttribute('aria-hidden', String(scrollInactive));
+  }
+  if (photosPanel) {
+    photosPanel.hidden = !photosOpen;
+    photosPanel.inert = !photosOpen;
+    photosPanel.setAttribute('aria-hidden', String(!photosOpen));
+  }
+  if (customizePanel) {
+    customizePanel.classList.toggle('panel-open', moreOpen);
+    customizePanel.inert = !moreOpen;
+    customizePanel.setAttribute('aria-hidden', String(!moreOpen));
+  }
+  document.getElementById('mobilePhotosBtn')?.setAttribute('aria-expanded', String(photosOpen));
+  document.getElementById('mobileMoreBtn')?.setAttribute('aria-expanded', String(moreOpen));
+
+  sections.forEach(section => {
+    const tool = section.dataset.mobileTool;
+    const active = hasItems && tool === _mobileActiveTool;
+    const tabBtn = toolStrip?.querySelector(`.mobile-tool-btn[data-tool="${tool}"]`);
+    section.hidden = !active;
+    section.inert = !active;
+    section.setAttribute('role', 'tabpanel');
+    if (tabBtn?.id) section.setAttribute('aria-labelledby', tabBtn.id);
+    section.setAttribute('aria-hidden', String(!active));
+  });
+}
+
+function _openMobileSheet(sheet, { focus = true } = {}) {
+  if (!_usesMobileLayout()) return;
+  if (sheet !== 'photos' && sheet !== 'more') return;
+  _clearCompareHold();
+  closeFontPicker();
+  _mobileOpenSheet = sheet;
+  document.body.setAttribute('data-mobile-sheet', sheet);
+  _syncMobileWorkspaceA11y();
+  if (!focus) return;
+  if (sheet === 'photos') {
+    const target = document.querySelector('.image-card.selected-preview .card-preview, .image-card .card-preview')
+      || document.getElementById('mobileAddBtn')
+      || document.getElementById('mobilePhotosCloseBtn');
+    target?.focus();
+  } else if (sheet === 'more') {
+    const target = document.getElementById('customizePanel')?.querySelector('button, input, select, a');
+    target?.focus();
+  }
+}
+
+function _closeMobileSheet({ restoreFocus = true } = {}) {
+  const closedSheet = _mobileOpenSheet;
+  if (!closedSheet) return;
+  _mobileOpenSheet = null;
+  document.body.removeAttribute('data-mobile-sheet');
+  const customizePanel = document.getElementById('customizePanel');
+  if (customizePanel) customizePanel.classList.remove('panel-open');
+  document.getElementById('customizeBtn')?.classList.remove('active');
+  document.getElementById('customizeBtn')?.setAttribute('aria-expanded', 'false');
+  _syncMobileWorkspaceA11y();
+  if (!restoreFocus || !_usesMobileLayout()) return;
+  if (closedSheet === 'photos') {
+    const btn = document.getElementById('mobilePhotosBtn');
+    if (btn && btn.getClientRects().length) btn.focus();
+    else _getEmptyImportFocusTarget()?.focus();
+  } else if (closedSheet === 'more') {
+    document.getElementById('mobileMoreBtn')?.focus();
+  }
+}
+
+function setupMobileEditor() {
+  const toolStrip = document.getElementById('mobileToolStrip');
+  const backdrop = document.getElementById('mobileSheetBackdrop');
+  const photosBtn = document.getElementById('mobilePhotosBtn');
+  const photosCloseBtn = document.getElementById('mobilePhotosCloseBtn');
+  const moreBtn = document.getElementById('mobileMoreBtn');
+  const moreCloseBtn = document.getElementById('mobileMoreCloseBtn');
+  const mobileAddBtn = document.getElementById('mobileAddBtn');
+  const filmstripAddBtn = document.getElementById('mobileFilmstripAddBtn');
+  const mobileFileInput = document.getElementById('mobileFileInput');
+  const videoExportToggle = document.getElementById('mobileVideoExportToggle');
 
   function isMobile() { return _usesMobileLayout(); }
   let mobileLayoutActive = isMobile();
-  let lastFocusedMobileTab = null;
-  let lastFocusedResizeHandleTab = null;
-  let lastFocusedDesktopElement = null;
+  let lastWindowWidth = window.innerWidth;
+  let lastFocusedMobileTool = null;
 
-  document.addEventListener('focusin', event => {
-    if (event.target?.id === 'sidebarResizeHandle') lastFocusedResizeHandleTab = 'settings';
-    else if (event.target?.id === 'mainResizeHandle') lastFocusedResizeHandleTab = 'preview';
-    else if (!isMobile()) lastFocusedResizeHandleTab = null;
-    if (!isMobile() && event.target?.closest?.('.mobile-tab-panel')) {
-      lastFocusedDesktopElement = event.target;
-    }
-  });
-
-  function switchTab(tab) {
-    if (!isMobile()) return;
-    _setMobileTabState(tabBar, tab);
-
-    // When switching to preview tab, fire a live preview update
-    if (tab === 'preview') scheduleLivePreview();
-
-    // Update tap-to-import overlay visibility for the new tab
-    updateEmptyTapOverlay();
-  }
-
-  function tabForPanel(panel) {
-    if (!panel?.id) return null;
-    return tabBar.querySelector(`.tab-btn[aria-controls="${panel.id}"]`)?.dataset.tab || null;
-  }
-
-  function desktopFocusTarget(tab) {
-    if (tab === 'settings') return document.getElementById('customizeBtn');
-    if (tab === 'photos') {
-      return document.querySelector('.image-card.selected-preview .card-preview, .image-card .card-preview')
-        || document.getElementById('addMoreBtn');
-    }
-    return state.items.length
-      ? document.getElementById('previewQualityBtn')
-      : document.getElementById('fileInput');
-  }
-
-  tabBar.querySelectorAll('.tab-btn').forEach(btn => {
-    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-    btn.addEventListener('focus', () => { lastFocusedMobileTab = btn.dataset.tab; });
-    btn.addEventListener('keydown', event => {
-      const tabs = [...tabBar.querySelectorAll('.tab-btn')];
-      const index = tabs.indexOf(btn);
-      let nextIndex = null;
-      if (event.key === 'ArrowRight') nextIndex = (index + 1) % tabs.length;
-      if (event.key === 'ArrowLeft') nextIndex = (index - 1 + tabs.length) % tabs.length;
-      if (event.key === 'Home') nextIndex = 0;
-      if (event.key === 'End') nextIndex = tabs.length - 1;
-      if (nextIndex == null) return;
-      event.preventDefault();
-      switchTab(tabs[nextIndex].dataset.tab);
-      tabs[nextIndex].focus();
+  // Tool strip tabs + arrow key navigation
+  if (toolStrip) {
+    const buttons = [...toolStrip.querySelectorAll('.mobile-tool-btn')];
+    buttons.forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        _setMobileTool(btn.dataset.tool);
+        btn.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+      });
+      btn.addEventListener('focus', () => { lastFocusedMobileTool = btn.dataset.tool; });
+      btn.addEventListener('keydown', event => {
+        const enabled = buttons.filter(candidate => !candidate.disabled);
+        const index = enabled.indexOf(btn);
+        if (index === -1) return;
+        let nextIndex = null;
+        if (event.key === 'ArrowRight') nextIndex = (index + 1) % enabled.length;
+        if (event.key === 'ArrowLeft') nextIndex = (index - 1 + enabled.length) % enabled.length;
+        if (event.key === 'Home') nextIndex = 0;
+        if (event.key === 'End') nextIndex = enabled.length - 1;
+        if (nextIndex == null) return;
+        event.preventDefault();
+        _setMobileTool(enabled[nextIndex].dataset.tool, { focus: true });
+        enabled[nextIndex].scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+      });
     });
-  });
-
-  // Default to preview tab on mobile
-  if (isMobile()) {
-    _setMobileTabState(tabBar, 'preview');
-  } else {
-    document.body.removeAttribute('data-mobile-tab');
-    _syncMobileTabPanels(tabBar, '', false);
   }
 
-  // Reset to no tab attribute on desktop
+  // Sheets (Photos & More)
+  photosBtn?.addEventListener('click', () => {
+    if (_mobileOpenSheet === 'photos') _closeMobileSheet({ restoreFocus: true });
+    else _openMobileSheet('photos');
+  });
+  photosCloseBtn?.addEventListener('click', () => _closeMobileSheet({ restoreFocus: true }));
+  moreBtn?.addEventListener('click', () => {
+    if (_mobileOpenSheet === 'more') _closeMobileSheet({ restoreFocus: true });
+    else _openMobileSheet('more');
+  });
+  moreCloseBtn?.addEventListener('click', () => _closeMobileSheet({ restoreFocus: true }));
+  backdrop?.addEventListener('click', () => _closeMobileSheet({ restoreFocus: true }));
+
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || !_mobileOpenSheet) return;
+    if (document.querySelector('.map-modal.open')) return;
+    event.preventDefault();
+    _closeMobileSheet({ restoreFocus: true });
+  });
+
+  // File picker shortcuts inside Photos sheet & Filmstrip
+  if (mobileAddBtn && mobileFileInput) {
+    mobileAddBtn.addEventListener('click', () => mobileFileInput.click());
+  }
+  if (filmstripAddBtn && mobileFileInput) {
+    filmstripAddBtn.addEventListener('click', () => mobileFileInput.click());
+  }
+
+  // Video export collapsible group on mobile
+  videoExportToggle?.addEventListener('click', () => {
+    const currentExpanded = videoExportToggle.getAttribute('aria-expanded') === 'true';
+    _mobileVideoExportManual = !currentExpanded;
+    _syncMobileVideoExportVisibility();
+  });
+
+  // Keep preview canvas smoothly fitted when the preview container changes size
+  // (e.g. filmstrip appears/disappears, tool panel changes height, or keyboard opens)
+  const dropZone = document.getElementById('dropZone');
+  if (dropZone && typeof ResizeObserver !== 'undefined') {
+    let refitRaf = 0;
+    const observer = new ResizeObserver(() => {
+      if (refitRaf) return;
+      refitRaf = requestAnimationFrame(() => {
+        refitRaf = 0;
+        _refitLivePreviewCanvas();
+      });
+    });
+    observer.observe(dropZone);
+  }
+
+  // Sync on language change (filmstrip aria-labels)
+  document.addEventListener('instaframe:languagechange', () => {
+    _syncMobileFilmstrip();
+  });
+
+  // Initial sync
+  _syncExifDrawerLocation();
+  if (isMobile()) {
+    _setMobileTool(_mobileActiveTool);
+  } else {
+    document.body.removeAttribute('data-mobile-sheet');
+    _syncMobileWorkspaceA11y();
+  }
+
+  _syncMobileEditorState = () => {
+    _syncExifDrawerLocation();
+    _syncMobileWorkspaceA11y();
+    _syncPreviewControlAvailability();
+  };
+
+  // Responsive transitions between desktop and mobile (and orientation changes)
   window.addEventListener('resize', () => {
     const activeElement = document.activeElement;
-    const hiddenResizeHandleFocused = activeElement?.matches?.('#sidebarResizeHandle, #mainResizeHandle');
     const openModalContainsFocus = [...document.querySelectorAll('.map-modal.open')]
       .some(modal => modal.contains(activeElement));
     const mobileNow = isMobile();
     const layoutChanged = mobileNow !== mobileLayoutActive;
-    const focusedResizeHandleTab = layoutChanged && mobileNow ? lastFocusedResizeHandleTab : null;
-    if (!mobileNow) {
-      const focusedTab = activeElement?.closest?.('.tab-btn')?.dataset.tab
-        || (layoutChanged ? lastFocusedMobileTab : null);
-      document.body.removeAttribute('data-mobile-tab');
-      _syncMobileTabPanels(tabBar, '', false);
-      if (focusedTab && !openModalContainsFocus) desktopFocusTarget(focusedTab)?.focus();
+    const widthChanged = Math.abs(window.innerWidth - lastWindowWidth) > 2;
+    lastWindowWidth = window.innerWidth;
+
+    // On phones, opening the virtual keyboard inside an EXIF/text input shrinks
+    // height only — avoid jarring canvas re-renders or moving focus.
+    const keyboardFocusInInput = mobileNow && !layoutChanged && !widthChanged
+      && _isTypingTarget(activeElement);
+    if (keyboardFocusInInput) {
+      _refitLivePreviewCanvas();
+      return;
     }
-    else {
-      const activePanel = activeElement?.closest?.('.mobile-tab-panel');
-      const focusedPanelTab = tabForPanel(activePanel);
-      const rememberedPanel = lastFocusedDesktopElement?.isConnected
-        ? lastFocusedDesktopElement.closest('.mobile-tab-panel')
-        : null;
-      const rememberedPanelTab = layoutChanged && !openModalContainsFocus
-        ? tabForPanel(rememberedPanel)
-        : null;
-      const restoreRememberedFocus = rememberedPanelTab
-        && !focusedPanelTab
-        && !focusedResizeHandleTab
-        && (!activeElement || activeElement === document.body || !activeElement.isConnected);
-      const currentTab = document.body.getAttribute('data-mobile-tab');
-      const activeTab = focusedPanelTab || focusedResizeHandleTab || rememberedPanelTab || currentTab || 'preview';
-      if (layoutChanged || !currentTab || (focusedPanelTab && focusedPanelTab !== currentTab)) {
-        _setMobileTabState(tabBar, activeTab);
-        if (restoreRememberedFocus && !openModalContainsFocus) {
-          lastFocusedDesktopElement.focus();
-        } else if ((focusedResizeHandleTab || hiddenResizeHandleFocused || (!activePanel && activeElement !== document.body))
-          && !openModalContainsFocus) {
-          tabBar.querySelector(`.tab-btn[data-tab="${activeTab}"]`)?.focus();
+
+    if (layoutChanged) {
+      if (!mobileNow) {
+        const wasMoreOpen = _mobileOpenSheet === 'more';
+        const wasPhotosOpen = _mobileOpenSheet === 'photos';
+        const focusedMobileEl = activeElement?.closest?.('#mobileTopBar, #mobileToolStrip, #mobileFilmstrip');
+        _mobileOpenSheet = null;
+        document.body.removeAttribute('data-mobile-sheet');
+        _syncExifDrawerLocation();
+        if (wasMoreOpen && typeof _setDesktopCustomizeOpen === 'function') {
+          _setDesktopCustomizeOpen(true, { focus: !openModalContainsFocus });
+        } else {
+          document.getElementById('customizePanel')?.classList.remove('panel-open');
+        }
+        _syncMobileWorkspaceA11y();
+        if (!openModalContainsFocus && focusedMobileEl) {
+          if (activeElement?.id === 'mobileMoreBtn') document.getElementById('customizeBtn')?.focus();
+          else if (activeElement?.id === 'mobilePhotosBtn' || wasPhotosOpen) {
+            (document.querySelector('.image-card.selected-preview .card-preview, .image-card .card-preview')
+              || document.getElementById('addMoreBtn'))?.focus();
+          } else if (activeElement?.id === 'mobileDownloadBtn') document.getElementById('downloadAllBtn')?.focus();
+          else if (activeElement?.id === 'mobileUndoBtn') document.getElementById('undoEditBtn')?.focus();
+          else if (activeElement?.id === 'mobileRedoBtn') document.getElementById('redoEditBtn')?.focus();
+          else if (lastFocusedMobileTool) {
+            document.querySelector(`.settings-section[data-mobile-tool="${lastFocusedMobileTool}"] input, .settings-section[data-mobile-tool="${lastFocusedMobileTool}"] select, .settings-section[data-mobile-tool="${lastFocusedMobileTool}"] button`)?.focus();
+          }
+        }
+      } else {
+        const wasDesktopCustomizeOpen = !!document.getElementById('customizePanel')?.classList.contains('panel-open');
+        const focusedSection = activeElement?.closest?.('.settings-section[data-mobile-tool]');
+        const focusedInExif = !!activeElement?.closest?.('#previewExifDrawer');
+        const focusedInPhotos = !!activeElement?.closest?.('#photosPanel');
+        const focusedDesktopChrome = activeElement?.matches?.('#sidebarResizeHandle, #mainResizeHandle, #customizeBtn, #undoEditBtn, #redoEditBtn, #previewQualityBtn, #zoomRange, #zoomInBtn, #zoomOutBtn, #zoomLabel, #previewCompareBtn');
+
+        _syncExifDrawerLocation();
+        if (focusedInExif) _setMobileTool('exif');
+        else if (focusedSection?.dataset.mobileTool) _setMobileTool(focusedSection.dataset.mobileTool);
+        else _setMobileTool(_mobileActiveTool);
+
+        if (wasDesktopCustomizeOpen) {
+          _openMobileSheet('more', { focus: !openModalContainsFocus });
+        } else if (focusedInPhotos && state.items.length) {
+          _openMobileSheet('photos', { focus: false });
+        } else {
+          _syncMobileWorkspaceA11y();
+        }
+
+        if (!openModalContainsFocus && focusedDesktopChrome) {
+          if (activeElement.id === 'customizeBtn') document.getElementById('mobileMoreBtn')?.focus();
+          else if (activeElement.id === 'undoEditBtn') document.getElementById('mobileUndoBtn')?.focus();
+          else if (activeElement.id === 'redoEditBtn') document.getElementById('mobileRedoBtn')?.focus();
+          else if (state.items.length) document.querySelector('#mobileToolStrip .mobile-tool-btn.active')?.focus();
+          else _getEmptyImportFocusTarget()?.focus();
         }
       }
+    } else {
+      _syncMobileWorkspaceA11y();
     }
-    if (layoutChanged) lastFocusedResizeHandleTab = null;
+
     mobileLayoutActive = mobileNow;
     updateUI();
     _syncPreviewZoomControl();
-    updateEmptyTapOverlay();
-    const previewPanel = document.getElementById('dropZone');
-    if (state.items.length && previewPanel && !previewPanel.hidden) {
+    _refitLivePreviewCanvas();
+    if (state.items.length) {
       _clearLivePreviewDetail();
       scheduleLivePreview();
     }
   });
-
-  // Mobile "Add Photos" button (in empty hint on Photos tab)
-  const mobileAddBtn = document.getElementById('mobileAddBtn');
-  const fileInput = document.getElementById('fileInput');
-  const mobileFileInput = document.getElementById('mobileFileInput');
-  if (mobileAddBtn && mobileFileInput) {
-    mobileAddBtn.addEventListener('click', () => mobileFileInput.click());
-  }
-
-  // ── Tap-to-import overlay for empty state ──────────────────────────────────
-  // A transparent overlay over the empty preview opens the file picker when
-  // tapped. The Photos tab keeps its visible import button unobstructed.
-
-  // Create overlay element once and reuse
-  const tapOverlay = document.createElement('div');
-  tapOverlay.className = 'mobile-empty-tap-overlay';
-  tapOverlay.style.display = 'none';
-  // Append to main so it covers whichever tab panel is visible
-  const mainEl = document.querySelector('.main');
-  if (mainEl) mainEl.appendChild(tapOverlay);
-
-  if (tapOverlay && fileInput) {
-    tapOverlay.addEventListener('click', (e) => {
-      // Only trigger when no files loaded and on mobile
-      if (!isMobile() || state.items.length > 0) return;
-      // Prevent double-trigger if a child button was the target
-      if (e.target !== tapOverlay) return;
-      fileInput.click();
-    });
-  }
-
-  function updateEmptyTapOverlay() {
-    if (!tapOverlay) return;
-    const empty   = state.items.length === 0;
-    const mobile  = isMobile();
-    const tab     = document.body.getAttribute('data-mobile-tab');
-    const active  = empty && mobile && tab === 'preview';
-    tapOverlay.style.display = active ? 'block' : 'none';
-  }
-
-  // Re-evaluate overlay whenever items change (hooked via updateUI calls)
-  // Expose via module-level variable so updateUI() can call it after state changes
-  _updateMobileEmptyOverlay = updateEmptyTapOverlay;
-
-  // Initial evaluation
-  updateEmptyTapOverlay();
 }
 
 // ─── Accent Color ─────────────────────────────────────────────────────────────
@@ -9231,6 +9708,7 @@ function _releasePageResources(event) {
   _imgCache.clear();
   _clearCompareHold();
   _clearCompareCache();
+  _releaseMobileFilmstripResources();
   _stopSpatialWiggle({ release: true });
   for (const canvas of _frameCache.values()) { canvas.width = 0; canvas.height = 0; }
   _frameCache.clear();
@@ -9315,26 +9793,34 @@ document.addEventListener('DOMContentLoaded', () => {
   setupHistoryControls();
   setupCompareControls();
   setupKeyboardShortcuts();
-  setupMobileTabs();
-  // On phones the editor would cover the photo, so it starts collapsed. On
-  // larger screens it reopens the way the user last left it.
-  if (_usesMobileLayout() || loadPrefs().exifEditorOpen === false) setLiveExifPanelOpen(false);
+  setupMobileEditor();
+  // On larger screens the EXIF drawer reopens the way the user last left it.
+  if (!_usesMobileLayout() && loadPrefs().exifEditorOpen === false) setLiveExifPanelOpen(false);
   document.addEventListener('input', event => {
     if (event.target?.matches?.('.sidebar input[type="range"], #cardSizeRange')) _syncRangeFill(event.target);
   });
-  document.getElementById('langToggleBtn')?.addEventListener('click', () => {
+  const toggleLanguage = () => {
     setLang(currentLang === 'en' ? 'ja' : 'en');
     rerenderCards();
     _refreshShareLinks();
+  };
+  document.getElementById('langToggleBtn')?.addEventListener('click', toggleLanguage);
+  document.getElementById('mobileLangBtn')?.addEventListener('click', toggleLanguage);
+  document.getElementById('mobileMoreLangBtn')?.addEventListener('click', toggleLanguage);
+  document.getElementById('mobileMoreShareBtn')?.addEventListener('click', openShareAppModal);
+  document.getElementById('mobileMoreClearBtn')?.addEventListener('click', async () => {
+    const cleared = await clearAllItems();
+    if (cleared) _closeMobileSheet({ restoreFocus: false });
   });
   updateUI();
   updatePreviewViewModifiedState();
   _refreshShareLinks();
 
   document.getElementById('downloadAllBtn').addEventListener('click', downloadAll);
-  document.getElementById('cancelExportBtn')?.addEventListener('click', () => {
-    _activeExportController?.abort();
-  });
+  document.getElementById('mobileDownloadBtn')?.addEventListener('click', downloadAll);
+  const cancelExport = () => { _activeExportController?.abort(); };
+  document.getElementById('cancelExportBtn')?.addEventListener('click', cancelExport);
+  document.getElementById('mobileCancelExportBtn')?.addEventListener('click', cancelExport);
   document.getElementById('clearAllBtn')?.addEventListener('click', () => clearAllItems());
 
   // Hide image section by default

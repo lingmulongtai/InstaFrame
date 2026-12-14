@@ -88,46 +88,35 @@ html, body { font-size: 14px; }
 .card-preview { border-radius: 19px 19px 8px 8px; }
 .export-progress { border-radius: 20px; }
 @media (max-width: 768px), (max-width: 1024px) and (max-height: 500px) and (orientation: landscape) {
-  :root { --tab-bar-h: calc(88px + var(--safe-area-bottom)); --workspace-header-h: 72px; }
-  .workspace-header { padding: 12px 16px; }
-  .workspace-heading-mark { width: 40px; height: 40px; }
-  .workspace-title { font-size: 20px; }
-  .preview-area { margin: 0 12px 4px; border-radius: 25px; padding: 16px; }
-  .preview-area:not(.has-preview) .preview-empty { padding-block: 16px; }
-  .preview-empty { gap: 25px; }
-  .sample-print { width: min(330px, 100%, 42vh); }
-  .preview-empty-text { font-size: 22px; }
-  .preview-empty-copy { gap: 14px; }
-  .photos-panel, body[data-workspace="empty"] .photos-panel { top: var(--workspace-header-h); }
-  .sidebar-header { min-height: var(--workspace-header-h); }
-  .sidebar-scroll { padding: 2px 12px 24px; }
-  .image-section { padding: 0 16px 20px; }
-  .section-header { margin-inline: -16px; padding: 14px 16px; }
-  .mobile-tab-bar {
-    left: 50%; right: auto; bottom: calc(10px + var(--safe-area-bottom));
-    transform: translateX(-50%); width: min(410px, calc(100% - 24px)); height: 64px;
-    padding: 5px; border: 1px solid var(--border); border-radius: 999px;
-    background: color-mix(in srgb, var(--surface) 95%, transparent);
-    box-shadow: 0 10px 35px rgba(0,0,0,.3);
-  }
-  .tab-btn { min-width: 0; flex-direction: row; gap: 6px; border-radius: 999px; color: var(--text-2); padding: 8px 6px; font-size: 11px; font-weight: 700; }
-  .tab-btn svg { width: 19px; height: 19px; }
-  .tab-btn.active { color: var(--accent-fg); background: var(--accent); }
-  .tab-btn:focus-visible { border-radius: 999px; }
+  .sidebar { background: var(--surface); }
+  .sidebar-scroll { padding: 6px 12px calc(10px + var(--safe-area-bottom)); }
+  .settings-section { margin: 0; padding: 2px 0 4px; border-radius: 0; background: transparent; }
+  .setting-row { padding: 6px 4px; min-height: 44px; }
+  .setting-row:has(> .setting-control > .range-wrap) { padding-top: 4px; padding-bottom: 2px; }
+  .pill-option span, .ratio-pill label { min-height: 44px; border-radius: 12px; font-size: 12.5px; }
+  .customize-panel { background: var(--bg); padding: 0 14px calc(20px + var(--safe-area-bottom)); }
+  .preview-area { margin: 0 8px 6px; border-radius: 18px; padding: 8px; }
+  body[data-workspace="empty"] .preview-area { margin: 2px 10px calc(10px + var(--safe-area-bottom)); border-radius: 22px; padding: 12px 14px; }
+  .preview-area:not(.has-preview) .preview-empty { padding-block: 4px; gap: 16px; }
+  .sample-print { width: min(260px, 74vw, 37vh); }
+  .preview-empty-text { font-size: 20px; }
+  .preview-empty-copy { gap: 10px; }
+  .image-section { padding: 0 14px 18px; }
+  .section-header { margin-inline: -14px; padding: 12px 14px; }
 }
-@media (max-height: 500px) and (orientation: landscape) {
-  :root { --workspace-header-h: 56px; --tab-bar-h: calc(72px + var(--safe-area-bottom)); }
-  .workspace-header { padding-block: 6px; }
-  .mobile-tab-bar { height: 52px; bottom: calc(8px + var(--safe-area-bottom)); }
+@media (max-width: 1024px) and (max-height: 500px) and (orientation: landscape) {
+  body[data-workspace="active"] .preview-area { margin: 0 6px 4px; border-radius: 16px; padding: 6px; }
+  body[data-workspace="active"] .sidebar-scroll { padding: 6px 10px 10px; }
+  body[data-workspace="empty"] .preview-area { margin: 0 8px calc(8px + var(--safe-area-bottom)); padding: 8px 14px; }
+  body[data-workspace="empty"] .sample-print { width: min(210px, 36vw, 56vh); }
 }
 @media (prefers-reduced-motion: reduce) {
   .sample-print { animation: none; }
 }
 
-/* Very short landscape windows need their height for the picture and controls. */
-@media (max-height: 400px) and (orientation: landscape) {
+/* Very short desktop landscape windows need their height for the picture and controls. */
+@media (min-width: 1025px) and (max-height: 400px) and (orientation: landscape) {
   :root { --workspace-header-h: 0px; }
   .workspace-header { display: none; }
   .sidebar-header { min-height: 56px; }
-  body[data-mobile-tab="photos"] .empty-hint .mobile-add-btn { margin-top: 4px; }
 }
