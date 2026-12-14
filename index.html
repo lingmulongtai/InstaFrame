@@ -363,6 +363,39 @@
         </div>
       </div>
 
+      <div class="sidebar-sep"></div>
+
+      <!-- ── Film ─────────────────────────────────────────────────────────── -->
+      <div class="settings-section">
+        <div class="section-heading">
+          <svg class="section-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M4.5 2.5v11M11.5 2.5v11M1.5 5.5h3M1.5 8h3M1.5 10.5h3M11.5 5.5h3M11.5 8h3M11.5 10.5h3"/></svg>
+          <span data-i18n="sectionFilm">Film</span>
+        </div>
+
+        <div class="setting-row">
+          <label class="setting-label" for="filmPresetSelect" id="filmPresetLabel" data-i18n="filmPreset">Preset</label>
+          <div class="setting-control">
+            <select id="filmPresetSelect" class="font-select" aria-labelledby="filmPresetLabel">
+              <option value="off" data-i18n="filmPresetOff">Off</option>
+              <option value="pro400h" data-i18n="filmPresetPro400h">PRO 400H-like</option>
+              <option value="superia" data-i18n="filmPresetSuperia">Superia-like</option>
+              <option value="classic-neg" data-i18n="filmPresetClassicNeg">Classic Neg.-like</option>
+              <option value="c200" data-i18n="filmPresetC200">C200-like</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="setting-row is-hidden" id="filmStrengthRow">
+          <label class="setting-label" for="filmStrengthRange" id="filmStrengthLabel" data-i18n="filmStrength">Strength</label>
+          <div class="setting-control">
+            <div class="range-wrap">
+              <input type="range" id="filmStrengthRange" min="0" max="100" step="1" value="100" aria-labelledby="filmStrengthLabel">
+              <span class="range-val" id="filmStrengthVal">100%</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="sidebar-sep" data-frame-only></div>
 
       <!-- ── Typography ─────────────────────────────────────────────────────── -->
@@ -1142,6 +1175,7 @@
 <script src="js/heif.js"></script>
 <script src="js/config.js"></script>
 <script src="js/i18n.js"></script>
+<script src="js/film-look.js"></script>
 <script src="js/frame-engine.js"></script>
 <script src="js/app.js"></script>
 <script src="js/workspace-scroll.js"></script>
