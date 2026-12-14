@@ -7319,11 +7319,17 @@ function _showLayoutIssues(issues = []) {
 
 // One item downloads as its own file; several are packed into a ZIP.
 function _syncDownloadAllLabel() {
-  const text = state.items.length > 1 ? t('downloadAllZip') : t('downloadSingle');
+  const isBatch = state.items.length > 1;
+  const fullText = isBatch ? t('downloadAllZip') : t('downloadSingle');
   const label = document.getElementById('downloadAllLabel');
-  if (label) label.textContent = text;
+  if (label) label.textContent = fullText;
   const mobileLabel = document.getElementById('mobileDownloadLabel');
-  if (mobileLabel) mobileLabel.textContent = text;
+  if (mobileLabel) mobileLabel.textContent = isBatch ? t('mobileSaveZip') : t('mobileSaveSingle');
+  const mobileBtn = document.getElementById('mobileDownloadBtn');
+  if (mobileBtn) {
+    mobileBtn.setAttribute('aria-label', fullText);
+    mobileBtn.title = fullText;
+  }
 }
 
 function updateUI() {

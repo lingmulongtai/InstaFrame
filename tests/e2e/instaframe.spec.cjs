@@ -10371,6 +10371,21 @@ test('mobile editing workspace passes axe-core and enforces 44px touch targets',
     expect(item.width, `${item.sel} width`).toBeGreaterThanOrEqual(44);
   }
 
+  // Ensure mobile top bar buttons never overlap each other even in Japanese batch mode
+  await page.evaluate(() => window.setLang('ja'));
+  const topBarRects = await page.evaluate(() => (
+    ['#mobilePhotosBtn', '#mobileUndoBtn', '#mobileRedoBtn', '#mobileMoreBtn', '#mobileDownloadBtn']
+      .map(sel => {
+        const r = document.querySelector(sel).getBoundingClientRect();
+        return { sel, left: r.left, right: r.right };
+      })
+  ));
+  for (let i = 1; i < topBarRects.length; i += 1) {
+    expect(topBarRects[i].left, `${topBarRects[i].sel} should not overlap ${topBarRects[i - 1].sel}`)
+      .toBeGreaterThanOrEqual(topBarRects[i - 1].right - 0.5);
+  }
+  expect(topBarRects[topBarRects.length - 1].right).toBeLessThanOrEqual(390);
+
   // One-tap filmstrip switches active photo without leaving the editor
   await page.locator('#filmstrip-item-2').click();
   await expect(page.locator('#filmstrip-item-2')).toHaveAttribute('aria-pressed', 'true');
