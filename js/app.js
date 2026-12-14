@@ -1023,7 +1023,10 @@ function setupLocationPrivacy() {
     if (event.target === modal) _cancelLocationConsent();
   });
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && modal?.classList.contains('open')) _cancelLocationConsent();
+    if (event.key === 'Escape' && modal?.classList.contains('open')) {
+      event.preventDefault();
+      _cancelLocationConsent();
+    }
   });
   document.addEventListener('instaframe:languagechange', updateLocationPrivacyStatus);
 
@@ -5592,7 +5595,7 @@ function applyPreviewTransform() {
 }
 
 function _isHorizontalPreviewZoomControl() {
-  return window.matchMedia('(max-width: 1024px) and (max-height: 480px) and (orientation: landscape)').matches;
+  return window.matchMedia('(min-width: 1025px) and (max-height: 480px) and (orientation: landscape)').matches;
 }
 
 function _syncPreviewZoomControl() {
@@ -7763,6 +7766,7 @@ function setupDropZone() {
     if (!zone.classList.contains('has-preview')) return;
     // Skip if the click landed on an interactive overlay element
     if (e.target.closest('button, input, select, a, label, .preview-exif-wrap, .preview-zoom-bar, .preview-quality-wrap, .preview-history-wrap, .preview-reset-view-btn')) return;
+    if (_isTypingTarget(document.activeElement)) document.activeElement.blur();
     _panDragging = true;
     _previewGestureActive = true;
     _panStart    = { x: e.clientX, y: e.clientY };
@@ -9318,6 +9322,24 @@ function setupMobileEditor() {
   let mobileLayoutActive = isMobile();
   let lastWindowWidth = window.innerWidth;
   let lastFocusedMobileTool = null;
+  let lastFocusedMobileControlId = null;
+  let lastFocusedDesktopElement = null;
+
+  document.addEventListener('focusin', event => {
+    const target = event.target;
+    if (!isMobile()) {
+      lastFocusedMobileControlId = null;
+      if (target && target !== document.body && !target.closest?.('.map-modal')) {
+        lastFocusedDesktopElement = target;
+      }
+      return;
+    }
+    if (target?.closest?.('#mobileTopBar, #mobileToolStrip, #mobileFilmstrip')) {
+      lastFocusedMobileControlId = target.id || null;
+    } else {
+      lastFocusedMobileControlId = null;
+    }
+  });
 
   // Tool strip tabs + arrow key navigation
   if (toolStrip) {
@@ -9360,8 +9382,8 @@ function setupMobileEditor() {
   backdrop?.addEventListener('click', () => _closeMobileSheet({ restoreFocus: true }));
 
   document.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || !_mobileOpenSheet) return;
-    if (document.querySelector('.map-modal.open')) return;
+    if (event.defaultPrevented || event.key !== 'Escape' || !_mobileOpenSheet) return;
+    if (document.querySelector('.map-modal.open') || event.target?.closest?.('.map-modal')) return;
     event.preventDefault();
     _closeMobileSheet({ restoreFocus: true });
   });
@@ -9440,6 +9462,8 @@ function setupMobileEditor() {
         const wasMoreOpen = _mobileOpenSheet === 'more';
         const wasPhotosOpen = _mobileOpenSheet === 'photos';
         const focusedMobileEl = activeElement?.closest?.('#mobileTopBar, #mobileToolStrip, #mobileFilmstrip');
+        const focusedMobileId = focusedMobileEl ? activeElement.id : lastFocusedMobileControlId;
+        lastFocusedMobileControlId = null;
         _mobileOpenSheet = null;
         document.body.removeAttribute('data-mobile-sheet');
         _syncExifDrawerLocation();
@@ -9449,24 +9473,30 @@ function setupMobileEditor() {
           document.getElementById('customizePanel')?.classList.remove('panel-open');
         }
         _syncMobileWorkspaceA11y();
-        if (!openModalContainsFocus && focusedMobileEl) {
-          if (activeElement?.id === 'mobileMoreBtn') document.getElementById('customizeBtn')?.focus();
-          else if (activeElement?.id === 'mobilePhotosBtn' || wasPhotosOpen) {
+        if (!openModalContainsFocus && focusedMobileId) {
+          if (focusedMobileId === 'mobileMoreBtn') document.getElementById('customizeBtn')?.focus();
+          else if (focusedMobileId === 'mobilePhotosBtn' || wasPhotosOpen) {
             (document.querySelector('.image-card.selected-preview .card-preview, .image-card .card-preview')
               || document.getElementById('addMoreBtn'))?.focus();
-          } else if (activeElement?.id === 'mobileDownloadBtn') document.getElementById('downloadAllBtn')?.focus();
-          else if (activeElement?.id === 'mobileUndoBtn') document.getElementById('undoEditBtn')?.focus();
-          else if (activeElement?.id === 'mobileRedoBtn') document.getElementById('redoEditBtn')?.focus();
+          } else if (focusedMobileId === 'mobileDownloadBtn') document.getElementById('downloadAllBtn')?.focus();
+          else if (focusedMobileId === 'mobileUndoBtn') document.getElementById('undoEditBtn')?.focus();
+          else if (focusedMobileId === 'mobileRedoBtn') document.getElementById('redoEditBtn')?.focus();
           else if (lastFocusedMobileTool) {
             document.querySelector(`.settings-section[data-mobile-tool="${lastFocusedMobileTool}"] input, .settings-section[data-mobile-tool="${lastFocusedMobileTool}"] select, .settings-section[data-mobile-tool="${lastFocusedMobileTool}"] button`)?.focus();
           }
         }
       } else {
         const wasDesktopCustomizeOpen = !!document.getElementById('customizePanel')?.classList.contains('panel-open');
-        const focusedSection = activeElement?.closest?.('.settings-section[data-mobile-tool]');
-        const focusedInExif = !!activeElement?.closest?.('#previewExifDrawer');
-        const focusedInPhotos = !!activeElement?.closest?.('#photosPanel');
-        const focusedDesktopChrome = activeElement?.matches?.('#sidebarResizeHandle, #mainResizeHandle, #customizeBtn, #undoEditBtn, #redoEditBtn, #previewQualityBtn, #zoomRange, #zoomInBtn, #zoomOutBtn, #zoomLabel, #previewCompareBtn');
+        const effectiveDesktopTarget = (activeElement && activeElement !== document.body && !openModalContainsFocus)
+          ? activeElement
+          : (!openModalContainsFocus && lastFocusedDesktopElement?.isConnected ? lastFocusedDesktopElement : null);
+        const restoreRememberedDesktopFocus = effectiveDesktopTarget
+          && effectiveDesktopTarget !== activeElement
+          && (!activeElement || activeElement === document.body);
+        const focusedSection = effectiveDesktopTarget?.closest?.('.settings-section[data-mobile-tool]');
+        const focusedInExif = !!effectiveDesktopTarget?.closest?.('#previewExifDrawer');
+        const focusedInPhotos = !!effectiveDesktopTarget?.closest?.('#photosPanel');
+        const focusedDesktopChrome = effectiveDesktopTarget?.matches?.('#sidebarResizeHandle, #mainResizeHandle, #customizeBtn, #undoEditBtn, #redoEditBtn, #previewQualityBtn, #zoomRange, #zoomInBtn, #zoomOutBtn, #zoomLabel, #previewCompareBtn');
 
         _syncExifDrawerLocation();
         if (focusedInExif) _setMobileTool('exif');
@@ -9482,12 +9512,15 @@ function setupMobileEditor() {
         }
 
         if (!openModalContainsFocus && focusedDesktopChrome) {
-          if (activeElement.id === 'customizeBtn') document.getElementById('mobileMoreBtn')?.focus();
-          else if (activeElement.id === 'undoEditBtn') document.getElementById('mobileUndoBtn')?.focus();
-          else if (activeElement.id === 'redoEditBtn') document.getElementById('mobileRedoBtn')?.focus();
+          if (effectiveDesktopTarget.id === 'customizeBtn') document.getElementById('mobileMoreBtn')?.focus();
+          else if (effectiveDesktopTarget.id === 'undoEditBtn') document.getElementById('mobileUndoBtn')?.focus();
+          else if (effectiveDesktopTarget.id === 'redoEditBtn') document.getElementById('mobileRedoBtn')?.focus();
           else if (state.items.length) document.querySelector('#mobileToolStrip .mobile-tool-btn.active')?.focus();
           else _getEmptyImportFocusTarget()?.focus();
+        } else if (restoreRememberedDesktopFocus && effectiveDesktopTarget?.getClientRects().length) {
+          effectiveDesktopTarget.focus();
         }
+        lastFocusedDesktopElement = null;
       }
     } else {
       _syncMobileWorkspaceA11y();
