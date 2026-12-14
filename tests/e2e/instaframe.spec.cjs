@@ -1685,10 +1685,10 @@ test('mobile error details remain visible when an error card is selected', async
   await page.locator('#fileInput').setInputFiles({
     name: 'broken.png', mimeType: 'image/png', buffer: Buffer.from('invalid image'),
   });
-  await page.locator('#tabPhotosBtn').click();
+  await page.locator('#mobilePhotosBtn').click();
   await expect(page.locator('#status-badge-1 .status-dot')).toHaveClass(/error/);
   await page.locator('#preview-1').click();
-  await expect(page.locator('body')).toHaveAttribute('data-mobile-tab', 'photos');
+  await expect(page.locator('body')).toHaveAttribute('data-mobile-sheet', 'photos');
   await expect(page.locator('#error-details-1')).toBeVisible();
   await expect(page.locator('#preview-1')).toHaveAttribute('aria-pressed', 'true');
 });
@@ -1835,7 +1835,7 @@ test('modal background stays inert and focus remains in the dialog across respon
     };
   });
   expect(await page.locator('.app-shell').evaluate(element => element.inert)).toBe(true);
-  expect(await page.locator('#mobileTabBar').evaluate(element => element.inert)).toBe(true);
+  expect(await page.locator('#mobileSheetBackdrop').evaluate(element => element.inert)).toBe(true);
 
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await modal.evaluate(element => element.contains(document.activeElement))).toBe(true);
@@ -1846,7 +1846,7 @@ test('modal background stays inert and focus remains in the dialog across respon
   await expect(remove).toBeFocused();
   expect(await page.evaluate(() => window.__modalRestoreFocusCalls)).toBe(2);
   expect(await page.locator('.app-shell').evaluate(element => element.inert)).toBe(false);
-  expect(await page.locator('#mobileTabBar').evaluate(element => element.inert)).toBe(false);
+  expect(await page.locator('#mobileSheetBackdrop').evaluate(element => element.inert)).toBe(false);
 });
 
 test('modal focus return activates its hidden mobile workspace panel', async ({ page }) => {
@@ -1856,13 +1856,16 @@ test('modal focus return activates its hidden mobile workspace panel', async ({ 
   await expect(page.locator('#locationPrivacyOnceBtn')).toBeFocused();
 
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.locator('#tabPreviewBtn')).toHaveAttribute('aria-selected', 'true');
-  await expect(page.locator('#settingsPanel')).toBeHidden();
+  // Simulate the underlying sheet closing while the modal is open
+  await page.evaluate(() => {
+    if (typeof window._closeMobileSheet === 'function') window._closeMobileSheet({ restoreFocus: false });
+  });
+  await expect(page.locator('#customizePanel')).toBeHidden();
 
   await page.keyboard.press('Escape');
   await expect(page.locator('#locationPrivacyModal')).not.toHaveClass(/open/);
-  await expect(page.locator('#tabSettingsBtn')).toHaveAttribute('aria-selected', 'true');
-  await expect(page.locator('#settingsPanel')).toBeVisible();
+  await expect(page.locator('body')).toHaveAttribute('data-mobile-sheet', 'more');
+  await expect(page.locator('#customizePanel')).toBeVisible();
   await expect(managePrivacy).toBeFocused();
 });
 
@@ -1930,24 +1933,24 @@ test('dynamic panels and selectors expose keyboard state without hidden focus ta
   }
 
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.locator('#tabPreviewBtn')).toHaveAttribute('aria-controls', 'dropZone');
-  await expect(page.locator('#tabPhotosBtn')).toHaveAttribute('aria-controls', 'photosPanel');
-  await expect(page.locator('#tabSettingsBtn')).toHaveAttribute('aria-controls', 'settingsPanel');
-  await expect(page.locator('#dropZone')).toHaveAttribute('role', 'tabpanel');
-  await expect(page.locator('#dropZone')).toHaveAttribute('aria-labelledby', 'tabPreviewBtn');
-  await expect(page.locator('#photosPanel')).toHaveAttribute('role', 'tabpanel');
-  await expect(page.locator('#photosPanel')).toHaveAttribute('aria-labelledby', 'tabPhotosBtn');
-  await expect(page.locator('#settingsPanel')).toHaveAttribute('role', 'tabpanel');
-  await expect(page.locator('#settingsPanel')).toHaveAttribute('aria-labelledby', 'tabSettingsBtn');
+  await expect(page.locator('#toolBtnFilm')).toHaveAttribute('aria-controls', 'sectionFilm');
+  await expect(page.locator('#toolBtnFrame')).toHaveAttribute('aria-controls', 'sectionFrame');
+  await expect(page.locator('#toolBtnExif')).toHaveAttribute('aria-controls', 'mobileExifSection');
+  await expect(page.locator('#sectionFilm')).toHaveAttribute('role', 'tabpanel');
+  await expect(page.locator('#sectionFilm')).toHaveAttribute('aria-labelledby', 'toolBtnFilm');
+  await expect(page.locator('#sectionFrame')).toHaveAttribute('role', 'tabpanel');
+  await expect(page.locator('#sectionFrame')).toHaveAttribute('aria-labelledby', 'toolBtnFrame');
   expect(await page.locator('#dropZone').evaluate(element => ({ hidden: element.hidden, inert: element.inert }))).toEqual({ hidden: false, inert: false });
   expect(await page.locator('#photosPanel').evaluate(element => ({ hidden: element.hidden, inert: element.inert }))).toEqual({ hidden: true, inert: true });
-  expect(await page.locator('#settingsPanel').evaluate(element => ({ hidden: element.hidden, inert: element.inert }))).toEqual({ hidden: true, inert: true });
-  await page.locator('#tabPreviewBtn').focus();
+  expect(await page.locator('#sectionFilm').evaluate(element => ({ hidden: element.hidden, inert: element.inert }))).toEqual({ hidden: false, inert: false });
+  expect(await page.locator('#sectionFrame').evaluate(element => ({ hidden: element.hidden, inert: element.inert }))).toEqual({ hidden: true, inert: true });
+  await page.locator('#toolBtnFilm').focus();
   await page.keyboard.press('ArrowRight');
-  await expect(page.locator('#tabPhotosBtn')).toHaveAttribute('aria-selected', 'true');
-  await expect(page.locator('#tabPhotosBtn')).toBeFocused();
-  expect(await page.locator('#dropZone').evaluate(element => ({ hidden: element.hidden, inert: element.inert }))).toEqual({ hidden: true, inert: true });
-  expect(await page.locator('#photosPanel').evaluate(element => ({ hidden: element.hidden, inert: element.inert }))).toEqual({ hidden: false, inert: false });
+  await expect(page.locator('#toolBtnFrame')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#toolBtnFrame')).toBeFocused();
+  expect(await page.locator('#sectionFilm').evaluate(element => ({ hidden: element.hidden, inert: element.inert }))).toEqual({ hidden: true, inert: true });
+  expect(await page.locator('#sectionFrame').evaluate(element => ({ hidden: element.hidden, inert: element.inert }))).toEqual({ hidden: false, inert: false });
+  expect(await page.locator('#dropZone').evaluate(element => ({ hidden: element.hidden, inert: element.inert }))).toEqual({ hidden: false, inert: false });
 });
 
 test('closing the preview quality menu from outside restores visible focus', async ({ page }) => {
@@ -1976,32 +1979,28 @@ test('responsive transitions keep focus in the matching workspace panel', async 
   const photoPreview = page.locator('#preview-1');
   await photoPreview.focus();
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.locator('#tabPhotosBtn')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('body')).toHaveAttribute('data-mobile-sheet', 'photos');
   await expect(photoPreview).toBeFocused();
 
   await page.setViewportSize({ width: 1280, height: 720 });
   await expect(page.locator('#settingsPanel')).toBeVisible();
-  await expect(page.locator('body')).not.toHaveAttribute('data-mobile-tab');
+  await expect(page.locator('body')).not.toHaveAttribute('data-mobile-sheet');
   expect(await page.locator('#settingsPanel').evaluate(element => element.inert)).toBe(false);
+
   const fontSelect = page.locator('#fontFamily');
   await fontSelect.focus();
-  await page.evaluate(() => {
-    document.body.setAttribute('data-mobile-tab', 'photos');
-    document.activeElement.blur();
-  });
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.locator('#tabSettingsBtn')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#toolBtnText')).toHaveAttribute('aria-selected', 'true');
   await expect(fontSelect).toBeFocused();
 
-  await page.locator('#tabSettingsBtn').focus();
+  await page.locator('#mobileMoreBtn').focus();
   await page.setViewportSize({ width: 1280, height: 720 });
   await expect(page.locator('#customizeBtn')).toBeFocused();
 
   await page.locator('#sidebarResizeHandle').focus();
   await expect(page.locator('#sidebarResizeHandle')).toBeFocused();
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.locator('#tabSettingsBtn')).toHaveAttribute('aria-selected', 'true');
-  await expect(page.locator('#tabSettingsBtn')).toBeFocused();
+  await expect(page.locator('#toolBtnText')).toBeFocused();
 });
 
 test('mobile import moves focus to a visible preview control', async ({ page }) => {
@@ -2014,8 +2013,9 @@ test('mobile import moves focus to a visible preview control', async ({ page }) 
     mimeType: 'image/jpeg',
     buffer: createJpeg(),
   });
-  await expect(page.locator('#tabPreviewBtn')).toHaveAttribute('aria-selected', 'true');
-  await expect(page.locator('#previewQualityBtn')).toBeFocused();
+  await expect(page.locator('#livePreviewCanvas')).toBeVisible();
+  await expect(page.locator('#toolBtnFilm')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#toolBtnFilm')).toBeFocused();
   expect(await page.locator('#photosPanel').evaluate(element => element.inert)).toBe(true);
 });
 
@@ -7116,7 +7116,7 @@ if (process.env.INSTAFRAME_LARGE_JPEG) {
       await mobilePage.goto('/');
       await mobilePage.locator('#fileInput').setInputFiles(process.env.INSTAFRAME_LARGE_JPEG);
       await expect(mobilePage.locator('#outputEstimate')).toContainText(/縮小|scaled/, { timeout: 90_000 });
-      await mobilePage.locator('#tabPhotosBtn').click();
+      await mobilePage.locator('#mobilePhotosBtn').click();
       const downloadPromise = mobilePage.waitForEvent('download', { timeout: 150_000 });
       await mobilePage.locator('#dl-btn-1').click();
       const download = await downloadPromise;
@@ -8750,76 +8750,64 @@ test('short mobile previews keep empty and long error content reachable', async 
 test('mobile layout exposes import, settings, and a readable EXIF editor', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload();
+  await expect(page.locator('#mobileTopBar')).toBeVisible();
   await expect(page.locator('.preview-empty-cta')).toBeVisible();
-  await page.locator('#tabPhotosBtn').click();
-  await expect(page.locator('#photosPanel')).toBeVisible();
-  await expect(page.locator('#mobileAddBtn')).toBeVisible();
-  const [buttonBox, viewportWidth] = await Promise.all([
-    page.locator('#mobileAddBtn').boundingBox(),
-    page.evaluate(() => innerWidth),
-  ]);
-  expect(buttonBox.x + buttonBox.width / 2).toBeCloseTo(viewportWidth / 2, 0);
-  await page.locator('#tabPreviewBtn').click();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+
   await uploadJpegs(page);
-  const drawer = page.locator('#previewExifDrawer');
-  const zoomBar = page.locator('#previewZoomBar');
-  // The editor starts collapsed on phones so it does not cover the photo.
-  await expect(drawer).toBeVisible();
-  await expect(page.locator('.preview-exif-drawer-header')).toHaveAttribute('aria-expanded', 'false');
-  await expect(zoomBar).toHaveAttribute('aria-hidden', 'false');
-  await page.locator('.preview-exif-drawer-header').click();
-  await expect(page.locator('.preview-exif-drawer-header')).toHaveAttribute('aria-expanded', 'true');
-  await expect(zoomBar).toHaveAttribute('aria-hidden', 'true');
-  expect(await zoomBar.evaluate(element => element.inert)).toBe(true);
-  const [box, historyBox, headerTitleBox] = await Promise.all([
-    drawer.boundingBox(),
-    page.locator('#previewHistoryWrap').boundingBox(),
-    page.locator('.preview-exif-drawer-title').boundingBox(),
-  ]);
-  expect(box.width).toBeGreaterThan(250);
-  expect(box.width).toBeLessThanOrEqual(382);
-  expect(historyBox.x).toBeGreaterThanOrEqual(headerTitleBox.x + headerTitleBox.width + 8);
-  expect(historyBox.x + historyBox.width).toBeLessThanOrEqual(box.x + box.width - 8);
-  expect(historyBox.y).toBeGreaterThanOrEqual(box.y);
-  expect(historyBox.y + historyBox.height).toBeLessThanOrEqual(box.y + 44);
-  await page.locator('.preview-exif-drawer-header').click();
-  await expect(page.locator('.preview-exif-drawer-header')).toHaveAttribute('aria-expanded', 'false');
-  await expect(zoomBar).toBeVisible();
-  await expect(zoomBar).toHaveAttribute('aria-hidden', 'false');
-  expect(await zoomBar.evaluate(element => element.inert)).toBe(false);
-  const [zoomRangeBox, zoomInBox, zoomOutBox] = await Promise.all([
-    page.locator('#zoomRange').boundingBox(),
-    page.locator('#zoomInBtn').boundingBox(),
-    page.locator('#zoomOutBtn').boundingBox(),
-  ]);
-  expect(zoomRangeBox.height).toBeGreaterThanOrEqual(112);
-  expect(zoomInBox.width).toBeGreaterThanOrEqual(32);
-  expect(zoomInBox.height).toBeGreaterThanOrEqual(32);
-  expect(zoomOutBox.width).toBeGreaterThanOrEqual(32);
-  expect(zoomOutBox.height).toBeGreaterThanOrEqual(32);
-  await page.evaluate(() => document.documentElement.setAttribute('data-editor-size', 'large'));
-  const largeBox = await drawer.boundingBox();
-  expect(largeBox.x).toBeGreaterThanOrEqual(8);
-  expect(largeBox.x + largeBox.width).toBeLessThanOrEqual(382);
+  await expect(page.locator('#livePreviewCanvas')).toBeVisible();
+  await expect(page.locator('#mobileToolStrip')).toBeVisible();
+  await expect(page.locator('#previewZoomBar')).toBeHidden();
+  expect(await page.locator('#previewZoomBar').evaluate(element => element.inert)).toBe(true);
+
+  // Switch to the docked EXIF tool; preview stays visible above it and inputs stay >= 16px / >= 44px tall
+  await page.locator('#toolBtnExif').click();
+  await expect(page.locator('#previewExifDrawer')).toBeVisible();
+  await expect(page.locator('#livePreviewCanvas')).toBeVisible();
+  const exifMetrics = await page.evaluate(() => {
+    const input = document.getElementById('live-exif-make');
+    const drawer = document.getElementById('previewExifDrawer').getBoundingClientRect();
+    const preview = document.getElementById('livePreviewCanvas').getBoundingClientRect();
+    const inputRect = input.getBoundingClientRect();
+    return {
+      inMobileDock: !!document.getElementById('mobileExifSection').contains(input),
+      fontSize: parseFloat(getComputedStyle(input).fontSize),
+      inputHeight: inputRect.height,
+      drawerWidth: drawer.width,
+      previewBottom: preview.bottom,
+      drawerTop: drawer.top,
+    };
+  });
+  expect(exifMetrics.inMobileDock).toBe(true);
+  expect(exifMetrics.fontSize).toBeGreaterThanOrEqual(16);
+  expect(exifMetrics.inputHeight).toBeGreaterThanOrEqual(44);
+  expect(exifMetrics.drawerWidth).toBeGreaterThan(250);
+  expect(exifMetrics.previewBottom).toBeLessThanOrEqual(exifMetrics.drawerTop + 1);
+
+  // Narrow 320px phone keeps top bar, preview, and EXIF editor within the viewport
   await page.setViewportSize({ width: 320, height: 640 });
-  const [narrowBox, narrowHistoryBox, narrowHeaderTitleBox] = await Promise.all([
-    drawer.boundingBox(),
-    page.locator('#previewHistoryWrap').boundingBox(),
-    page.locator('.preview-exif-drawer-title').boundingBox(),
-  ]);
-  expect(narrowBox.x).toBeGreaterThanOrEqual(8);
-  expect(narrowHistoryBox.x).toBeGreaterThanOrEqual(narrowHeaderTitleBox.x + narrowHeaderTitleBox.width + 8);
-  expect(narrowHistoryBox.x + narrowHistoryBox.width).toBeLessThanOrEqual(narrowBox.x + narrowBox.width - 8);
-  expect(narrowHistoryBox.x + narrowHistoryBox.width).toBeLessThanOrEqual(312);
-  await page.locator('#tabPhotosBtn').click();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  const narrowTopBar = await page.locator('#mobileTopBar').boundingBox();
+  expect(narrowTopBar.x).toBeGreaterThanOrEqual(0);
+  expect(narrowTopBar.x + narrowTopBar.width).toBeLessThanOrEqual(320);
+
+  // Photos sheet and More sheet open and keep background inert
+  await page.locator('#mobilePhotosBtn').click();
   await expect(page.locator('#photosPanel')).toBeVisible();
   await expect(page.locator('#imageSection')).toBeVisible();
   await expect(page.locator('#emptyHint')).toBeHidden();
-  await page.locator('#tabSettingsBtn').click();
-  await expect(page.locator('.sidebar')).toBeVisible();
   expect(await page.locator('#dropZone').evaluate(element => element.inert)).toBe(true);
-  expect(await page.locator('#photosPanel').evaluate(element => element.inert)).toBe(true);
-  expect(await page.locator('#settingsPanel').evaluate(element => element.inert)).toBe(false);
+  await page.locator('#mobilePhotosCloseBtn').click();
+  await expect(page.locator('#photosPanel')).toBeHidden();
+  expect(await page.locator('#dropZone').evaluate(element => element.inert)).toBe(false);
+
+  await page.locator('#mobileMoreBtn').click();
+  await expect(page.locator('#customizePanel')).toBeVisible();
+  await expect(page.locator('#mobileQualityPills')).toBeVisible();
+  expect(await page.locator('#dropZone').evaluate(element => element.inert)).toBe(true);
+  await page.locator('#mobileMoreCloseBtn').click();
+  await expect(page.locator('#customizePanel')).toBeHidden();
+  await expect(page.locator('#mobileMoreBtn')).toBeFocused();
 });
 
 test('mobile controls stay inside simulated top and side safe areas', async ({ page }) => {
@@ -8840,42 +8828,29 @@ test('mobile controls stay inside simulated top and side safe areas', async ({ p
       return { top: bounds.top, right: bounds.right, bottom: bounds.bottom, left: bounds.left };
     };
     return {
+      topBar: rect('#mobileTopBar'),
       preview: rect('#dropZone'),
-      drawer: rect('#previewExifDrawer'),
-      history: rect('#previewHistoryWrap'),
-      firstTab: rect('#tabPreviewBtn'),
-      lastTab: rect('#tabSettingsBtn'),
+      toolStrip: rect('#mobileToolStrip'),
       sidebar: rect('.sidebar'),
     };
   });
 
-  expect(layout.preview.top).toBeGreaterThanOrEqual(24);
+  expect(layout.topBar.top).toBeGreaterThanOrEqual(24);
+  expect(layout.topBar.left).toBeGreaterThanOrEqual(36);
+  expect(layout.preview.top).toBeGreaterThanOrEqual(layout.topBar.bottom - 1);
   expect(layout.preview.left).toBeGreaterThanOrEqual(36);
-  expect(layout.preview.right).toBeLessThanOrEqual(667 - 20);
-  expect(layout.drawer.top).toBeGreaterThanOrEqual(layout.preview.top + 8);
-  expect(layout.drawer.left).toBeGreaterThanOrEqual(layout.preview.left + 8);
-  expect(layout.drawer.right).toBeLessThanOrEqual(layout.preview.right - 8);
-  expect(layout.history.top).toBeGreaterThanOrEqual(layout.drawer.top);
-  expect(layout.history.right).toBeLessThanOrEqual(layout.drawer.right - 8);
-  expect(layout.firstTab.left).toBeGreaterThanOrEqual(36);
-  expect(layout.lastTab.right).toBeLessThanOrEqual(667 - 20);
+  expect(layout.preview.bottom).toBeLessThanOrEqual(360 - 18);
   expect(layout.sidebar.top).toBeGreaterThanOrEqual(24);
-  expect(layout.sidebar.left).toBeGreaterThanOrEqual(36);
+  expect(layout.sidebar.left).toBeGreaterThanOrEqual(layout.preview.right - 1);
   expect(layout.sidebar.right).toBeLessThanOrEqual(667 - 20);
+  expect(layout.sidebar.bottom).toBeLessThanOrEqual(360 - 18);
+  expect(layout.toolStrip.right).toBeLessThanOrEqual(667 - 20);
 });
 
-test('short landscape preview exposes a horizontal zoom control without clipping', async ({ page }) => {
-  await page.setViewportSize({ width: 667, height: 240 });
+test('short desktop landscape exposes a horizontal zoom control without clipping', async ({ page }) => {
+  await page.setViewportSize({ width: 1080, height: 420 });
   await page.reload();
-  await page.evaluate(() => {
-    const root = document.documentElement.style;
-    root.setProperty('--safe-area-top', '24px');
-    root.setProperty('--safe-area-right', '20px');
-    root.setProperty('--safe-area-bottom', '18px');
-    root.setProperty('--safe-area-left', '36px');
-  });
   await uploadJpegs(page);
-  await expect(page.locator('.preview-exif-drawer-header')).toHaveAttribute('aria-expanded', 'false');
 
   const zoom = page.locator('#zoomRange');
   const zoomBar = page.locator('#previewZoomBar');
@@ -8917,7 +8892,7 @@ test('short landscape preview exposes a horizontal zoom control without clipping
   await expect(zoom).toHaveAttribute('aria-valuenow', '1200');
 });
 
-test('wide phone landscapes keep mobile tabs, media controls, and safe areas usable', async ({ page }) => {
+test('wide phone landscapes keep mobile editor, filmstrip, media controls, and safe areas usable', async ({ page }) => {
   for (const height of [393, 240]) {
     await page.setViewportSize({ width: 852, height });
     await page.reload();
@@ -8929,18 +8904,15 @@ test('wide phone landscapes keep mobile tabs, media controls, and safe areas usa
       root.setProperty('--safe-area-left', '47px');
     });
 
-    await expect(page.locator('#mobileTabBar')).toBeVisible();
-    await expect(page.locator('body')).toHaveAttribute('data-mobile-tab', 'preview');
+    await expect(page.locator('#mobileTopBar')).toBeVisible();
     await page.locator('#fileInput').setInputFiles([
       { name: `wide-photo-${height}.jpg`, mimeType: 'image/jpeg', buffer: createJpeg() },
       { name: `wide-video-${height}.webm`, mimeType: 'video/webm', buffer: createWebm() },
     ]);
-    await page.locator('#tabPhotosBtn').click();
-    await page.locator('#preview-2').click();
+    await expect(page.locator('#mobileFilmstrip')).toBeVisible();
+    await page.locator('#filmstrip-item-2').click();
     await expect(page.locator('#dropZone')).toHaveClass(/has-video/);
     await expect(page.locator('#previewVideoBar')).toBeVisible();
-    await expect(page.locator('.preview-exif-drawer-header')).toHaveAttribute('aria-expanded', 'false');
-    await expect(page.locator('#zoomRange')).toHaveAttribute('aria-orientation', 'horizontal');
 
     const previewLayout = await page.evaluate(() => {
       const rect = selector => {
@@ -8948,53 +8920,35 @@ test('wide phone landscapes keep mobile tabs, media controls, and safe areas usa
         return { top: bounds.top, right: bounds.right, bottom: bounds.bottom, left: bounds.left };
       };
       return {
+        topBar: rect('#mobileTopBar'),
         preview: rect('#dropZone'),
-        zoom: rect('#previewZoomBar'),
         video: rect('#previewVideoBar'),
-        firstTab: rect('#tabPreviewBtn'),
-        lastTab: rect('#tabSettingsBtn'),
+        sidebar: rect('.sidebar'),
       };
     });
     for (const control of [
+      previewLayout.topBar,
       previewLayout.preview,
-      previewLayout.zoom,
       previewLayout.video,
-      previewLayout.firstTab,
-      previewLayout.lastTab,
+      previewLayout.sidebar,
     ]) {
       expect(control.left, `${height}px-high landscape left safe area`).toBeGreaterThanOrEqual(47);
       expect(control.right, `${height}px-high landscape right safe area`).toBeLessThanOrEqual(852 - 47);
     }
-    expect(previewLayout.preview.bottom).toBeLessThanOrEqual(height - 77);
-    expect(previewLayout.zoom.top).toBeGreaterThanOrEqual(previewLayout.preview.top);
-    expect(previewLayout.zoom.bottom).toBeLessThanOrEqual(previewLayout.preview.bottom);
+    expect(previewLayout.preview.bottom).toBeLessThanOrEqual(height - 21);
     expect(previewLayout.video.top).toBeGreaterThanOrEqual(previewLayout.preview.top);
     expect(previewLayout.video.bottom).toBeLessThanOrEqual(previewLayout.preview.bottom);
-    const controlsOverlap = !(
-      previewLayout.zoom.right <= previewLayout.video.left ||
-      previewLayout.zoom.left >= previewLayout.video.right ||
-      previewLayout.zoom.bottom <= previewLayout.video.top ||
-      previewLayout.zoom.top >= previewLayout.video.bottom
-    );
-    expect(controlsOverlap, `${height}px-high landscape zoom/video overlap`).toBe(false);
+    expect(previewLayout.sidebar.bottom).toBeLessThanOrEqual(height - 21);
 
-    await page.locator('#tabPhotosBtn').click();
+    await page.locator('#mobilePhotosBtn').click();
     await expect(page.locator('#photosPanel')).toBeVisible();
     const photos = await page.locator('#photosPanel').boundingBox();
     expect(photos.width).toBeGreaterThan(0);
     expect(photos.height).toBeGreaterThan(0);
     expect(photos.x).toBeGreaterThanOrEqual(47);
     expect(photos.x + photos.width).toBeLessThanOrEqual(852 - 47);
-    expect(photos.y + photos.height).toBeLessThanOrEqual(height - 77);
-
-    await page.locator('#tabSettingsBtn').click();
-    await expect(page.locator('.sidebar')).toBeVisible();
-    const sidebar = await page.locator('.sidebar').boundingBox();
-    expect(sidebar.width).toBeGreaterThan(0);
-    expect(sidebar.height).toBeGreaterThan(0);
-    expect(sidebar.x).toBeGreaterThanOrEqual(47);
-    expect(sidebar.x + sidebar.width).toBeLessThanOrEqual(852 - 47);
-    expect(sidebar.y + sidebar.height).toBeLessThanOrEqual(height - 77);
+    await page.locator('#mobilePhotosCloseBtn').click();
+    await expect(page.locator('#photosPanel')).toBeHidden();
   }
 });
 
@@ -9070,8 +9024,7 @@ test('short landscape map picker keeps its map and confirmation actions reachabl
     root.setProperty('--safe-area-left', '36px');
   });
   await uploadJpegs(page);
-  // Phones start with the EXIF editor collapsed so the photo stays visible.
-  await page.locator('.preview-exif-drawer-header').click();
+  await page.locator('#toolBtnExif').click();
   await page.locator('#openMapPickerBtn').click();
   await expect(page.locator('#mapPickerModal')).toHaveClass(/open/);
   await expect(page.locator('#mapPickerModal')).toHaveAttribute('aria-busy', 'false');
@@ -9111,43 +9064,40 @@ test('short landscape map picker keeps its map and confirmation actions reachabl
   await expect(page.locator('#live-exif-location')).toHaveValue('Kyoto, Japan');
 });
 
-test('short mobile Photos view keeps its empty import action visible and scrollable', async ({ page }) => {
+test('short mobile empty view keeps its import action visible and scrollable', async ({ page }) => {
   await page.setViewportSize({ width: 667, height: 240 });
   await page.reload();
-  await page.locator('#tabPhotosBtn').click();
 
-  const layout = await page.locator('#emptyHint').evaluate(hint => {
-    const button = document.getElementById('mobileAddBtn').getBoundingClientRect();
-    const bounds = hint.getBoundingClientRect();
+  const layout = await page.locator('#dropZone').evaluate(zone => {
+    const cta = zone.querySelector('.preview-empty-cta').getBoundingClientRect();
+    const bounds = zone.getBoundingClientRect();
     return {
-      buttonTop: button.top,
-      buttonBottom: button.bottom,
-      hintTop: bounds.top,
-      hintBottom: bounds.bottom,
-      overflowY: getComputedStyle(hint).overflowY,
-      clientHeight: hint.clientHeight,
-      scrollHeight: hint.scrollHeight,
+      ctaTop: cta.top,
+      ctaBottom: cta.bottom,
+      zoneTop: bounds.top,
+      zoneBottom: bounds.bottom,
+      overflowY: getComputedStyle(zone).overflowY,
     };
   });
 
-  expect(layout.buttonTop).toBeGreaterThanOrEqual(layout.hintTop);
-  expect(layout.buttonBottom).toBeLessThanOrEqual(layout.hintBottom);
+  expect(layout.ctaTop).toBeGreaterThanOrEqual(layout.zoneTop - 1);
+  expect(layout.ctaBottom).toBeLessThanOrEqual(layout.zoneBottom + 1);
   expect(layout.overflowY).toBe('auto');
-  expect(layout.scrollHeight).toBeGreaterThan(layout.clientHeight);
-  await page.locator('#mobileAddBtn').focus();
-  await expect(page.locator('#mobileAddBtn')).toBeFocused();
+  await page.locator('#fileInput').focus();
+  await expect(page.locator('#fileInput')).toBeFocused();
 });
 
 test('removing the final mobile Photos item focuses the visible import action', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload();
   await uploadJpegs(page);
-  await page.locator('#tabPhotosBtn').click();
+  await page.locator('#mobilePhotosBtn').click();
   await page.locator('#item-1 [data-action="remove"]').click();
   await page.locator('#destructiveConfirmAcceptBtn').click();
 
-  await expect(page.locator('#mobileAddBtn')).toBeVisible();
-  await expect(page.locator('#mobileAddBtn')).toBeFocused();
+  await expect(page.locator('#photosPanel')).toBeHidden();
+  await expect(page.locator('.preview-empty-cta')).toBeVisible();
+  await expect(page.locator('#fileInput')).toBeFocused();
   await expect(page.locator('#fileInput')).toHaveAttribute('tabindex', '0');
 });
 
@@ -9157,22 +9107,20 @@ test('confirming removal after a mobile transition focuses visible preview contr
   await expect(page.locator('#destructiveConfirmModal')).toHaveClass(/open/);
 
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.locator('#tabPreviewBtn')).toHaveAttribute('aria-selected', 'true');
   await page.locator('#destructiveConfirmAcceptBtn').click();
 
   await expect(page.locator('#item-1')).toHaveCount(0);
-  await expect(page.locator('#previewQualityBtn')).toBeVisible();
-  await expect(page.locator('#previewQualityBtn')).toBeFocused();
+  await expect(page.locator('#toolBtnFilm')).toBeVisible();
+  await expect(page.locator('#toolBtnFilm')).toBeFocused();
   expect(await page.evaluate(() => document.activeElement.closest('[inert]'))).toBeNull();
 });
 
-test('mobile Photos empty state opens its own file picker and moves to the preview', async ({ page }) => {
+test('mobile import reveals pinned preview and keeps Photos sheet inert until opened', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload();
-  await page.locator('#tabPhotosBtn').click();
 
   const chooserPromise = page.waitForEvent('filechooser');
-  await page.locator('#mobileAddBtn').click();
+  await page.locator('#fileInput').click();
   const chooser = await chooserPromise;
   await chooser.setFiles({
     name: 'mobile-photos-import.jpg',
@@ -9181,8 +9129,8 @@ test('mobile Photos empty state opens its own file picker and moves to the previ
   });
 
   await expect(page.locator('#livePreviewCanvas')).toBeVisible();
-  await expect(page.locator('#tabPreviewBtn')).toHaveAttribute('aria-selected', 'true');
-  await expect(page.locator('#previewQualityBtn')).toBeFocused();
+  await expect(page.locator('#mobileToolStrip')).toBeVisible();
+  await expect(page.locator('#toolBtnFilm')).toHaveAttribute('aria-selected', 'true');
   await expect(page.locator('#dropZone')).not.toHaveAttribute('inert', '');
   await expect(page.locator('#photosPanel')).toHaveAttribute('inert', '');
 });
@@ -9212,10 +9160,10 @@ test('keyboard card selection moves mobile focus into the selected preview', asy
     };
   });
 
-  await page.locator('#tabPhotosBtn').click();
+  await page.locator('#mobilePhotosBtn').click();
   await page.locator('#preview-2').focus();
   await page.locator('#preview-2').press('Enter');
-  await expect(page.locator('#tabPreviewBtn')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#photosPanel')).toBeHidden();
   await expect(page.locator('#videoPlayPauseBtn')).toBeFocused();
   expect(await page.evaluate(() => window.__videoFocusRectChecks)).toBeGreaterThanOrEqual(2);
   expect(await page.evaluate(() => document.activeElement.closest('[inert]'))).toBeNull();
@@ -9224,11 +9172,11 @@ test('keyboard card selection moves mobile focus into the selected preview', asy
     window.cancelAnimationFrame = window.__nativeFocusCancelAnimationFrame;
   });
 
-  await page.locator('#tabPhotosBtn').click();
+  await page.locator('#mobilePhotosBtn').click();
   await page.locator('#preview-1').focus();
   await page.locator('#preview-1').press('Enter');
-  await expect(page.locator('#tabPreviewBtn')).toHaveAttribute('aria-selected', 'true');
-  await expect(page.locator('#previewQualityBtn')).toBeFocused();
+  await expect(page.locator('#photosPanel')).toBeHidden();
+  await expect(page.locator('#toolBtnFilm')).toBeFocused();
   expect(await page.evaluate(() => document.activeElement.closest('[inert]'))).toBeNull();
 });
 
@@ -10220,4 +10168,220 @@ test('film preset changes photo pixels without altering the frame border and per
   await expect(strengthRow).toBeVisible();
   await expect(strengthRange).toHaveValue('65');
   await expect(page.locator('#filmStrengthVal')).toHaveText('65%');
+});
+
+test('before/after film compare works via Space hold and compare button, ignores inputs, and hides when film is off', async ({ page }) => {
+  await uploadJpegs(page, 1);
+
+  const compareBtn = page.locator('#previewCompareBtn');
+  const compareBadge = page.locator('#previewCompareBadge');
+  const presetSelect = page.locator('#filmPresetSelect');
+  const strengthRange = page.locator('#filmStrengthRange');
+
+  const samplePhotoPixel = () => page.evaluate(() => {
+    const canvas = document.getElementById('livePreviewCanvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    return Array.from(ctx.getImageData(Math.floor(canvas.width * 0.5), Math.floor(canvas.height * 0.42), 1, 1).data);
+  });
+  const pixelDiff = (a, b) => Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
+
+  // Hidden and disabled when film is Off; Space does nothing
+  await expect(presetSelect).toHaveValue('off');
+  await expect(compareBtn).toBeHidden();
+  await expect(compareBtn).toBeDisabled();
+  await expect(compareBadge).toBeHidden();
+  const unfilteredPixel = await samplePhotoPixel();
+
+  await page.keyboard.down('Space');
+  await expect(compareBadge).toBeHidden();
+  await page.keyboard.up('Space');
+
+  // Enable a film preset → compare button becomes visible with accessible tooltip
+  await presetSelect.selectOption('pro400h');
+  await expect(compareBtn).toBeVisible();
+  await expect(compareBtn).toBeEnabled();
+  await expect(compareBtn).toHaveAttribute('title', /Space|長押し/i);
+  await expect(compareBtn).toHaveAttribute('aria-label', /Space|長押し/i);
+
+  let filteredPixel = unfilteredPixel;
+  await expect.poll(async () => {
+    filteredPixel = await samplePhotoPixel();
+    return pixelDiff(filteredPixel, unfilteredPixel);
+  }).toBeGreaterThan(8);
+
+  // Hold Space (including repeat) → instant Before render + badge visible, no scroll
+  await page.locator('#livePreviewCanvas').click();
+  await page.keyboard.down('Space');
+  await expect(compareBadge).toBeVisible();
+  await expect(compareBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(async () => pixelDiff(await samplePhotoPixel(), unfilteredPixel)).toBeLessThanOrEqual(2);
+  // Simulate key repeat while held — must stay in Before without glitching
+  await page.evaluate(() => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', repeat: true, bubbles: true, cancelable: true }));
+  });
+  await expect(compareBadge).toBeVisible();
+
+  // Release Space → restores After immediately
+  await page.keyboard.up('Space');
+  await expect(compareBadge).toBeHidden();
+  await expect(compareBtn).toHaveAttribute('aria-pressed', 'false');
+  await expect.poll(async () => pixelDiff(await samplePhotoPixel(), filteredPixel)).toBeLessThanOrEqual(2);
+
+  // Space inside an input must NOT trigger compare
+  const modelInput = page.locator('#live-exif-model');
+  await modelInput.focus();
+  await page.keyboard.down('Space');
+  await expect(compareBadge).toBeHidden();
+  await page.keyboard.up('Space');
+
+  // Blur while holding Space restores After
+  await page.locator('#livePreviewCanvas').click();
+  await page.keyboard.down('Space');
+  await expect(compareBadge).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await expect(compareBadge).toBeHidden();
+  await page.keyboard.up('Space');
+
+  // Press-and-hold on the desktop compare button toggles Before/After
+  const btnBox = await compareBtn.boundingBox();
+  await page.mouse.move(btnBox.x + btnBox.width / 2, btnBox.y + btnBox.height / 2);
+  await page.mouse.down();
+  await expect(compareBadge).toBeVisible();
+  await expect.poll(async () => pixelDiff(await samplePhotoPixel(), unfilteredPixel)).toBeLessThanOrEqual(2);
+  await page.mouse.up();
+  await expect(compareBadge).toBeHidden();
+  await expect.poll(async () => pixelDiff(await samplePhotoPixel(), filteredPixel)).toBeLessThanOrEqual(2);
+
+  // Strength 0 hides/disables compare and ignores Space
+  await strengthRange.fill('0');
+  await strengthRange.dispatchEvent('input');
+  await strengthRange.dispatchEvent('change');
+  await expect(compareBtn).toBeHidden();
+  await expect(compareBtn).toBeDisabled();
+  await page.locator('#livePreviewCanvas').click();
+  await page.keyboard.down('Space');
+  await expect(compareBadge).toBeHidden();
+  await page.keyboard.up('Space');
+});
+
+test('mobile touch long-press toggles before/after compare while preserving pinch zoom', async ({ browser, browserName }) => {
+  test.skip(browserName !== 'chromium', 'CDP touch input is available in Chromium');
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const page = await context.newPage();
+  try {
+    await page.goto('/');
+    await page.locator('#fileInput').setInputFiles({ name: 'touch-compare.jpg', mimeType: 'image/jpeg', buffer: createJpeg() });
+    const canvas = page.locator('#livePreviewCanvas');
+    const compareBadge = page.locator('#previewCompareBadge');
+    await expect(canvas).toBeVisible();
+
+    const samplePhotoPixel = () => page.evaluate(() => {
+      const el = document.getElementById('livePreviewCanvas');
+      const ctx = el.getContext('2d', { willReadFrequently: true });
+      return Array.from(ctx.getImageData(Math.floor(el.width * 0.5), Math.floor(el.height * 0.42), 1, 1).data);
+    });
+    const pixelDiff = (a, b) => Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
+
+    const unfilteredPixel = await samplePhotoPixel();
+    const cdp = await context.newCDPSession(page);
+    const box = await canvas.boundingBox();
+    const cx = Math.round(box.x + box.width / 2);
+    const cy = Math.round(box.y + box.height / 2);
+
+    // Film Off: long-press does nothing
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: cx, y: cy, id: 1 }] });
+    await page.waitForTimeout(320);
+    await expect(compareBadge).toBeHidden();
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+
+    // Select a film preset via 1-tap chip
+    await page.locator('#filmPresetChips .film-preset-chip[data-preset="pro400h"]').click();
+    let filteredPixel = unfilteredPixel;
+    await expect.poll(async () => {
+      filteredPixel = await samplePhotoPixel();
+      return pixelDiff(filteredPixel, unfilteredPixel);
+    }).toBeGreaterThan(8);
+
+    // Long-press (~300ms > 250ms) shows Before and badge; release restores After
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: cx, y: cy, id: 2 }] });
+    await expect(compareBadge).toBeVisible({ timeout: 1500 });
+    await expect.poll(async () => pixelDiff(await samplePhotoPixel(), unfilteredPixel)).toBeLessThanOrEqual(2);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect(compareBadge).toBeHidden();
+    await expect.poll(async () => pixelDiff(await samplePhotoPixel(), filteredPixel)).toBeLessThanOrEqual(2);
+
+    // Moving finger past threshold cancels hold before 250ms
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: cx, y: cy, id: 3 }] });
+    await page.waitForTimeout(80);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: cx + 30, y: cy, id: 3 }] });
+    await page.waitForTimeout(260);
+    await expect(compareBadge).toBeHidden();
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+
+    // Two-finger pinch cancels compare and zooms the preview
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: cx - 30, y: cy, id: 4 }],
+    });
+    await page.waitForTimeout(60);
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: cx - 30, y: cy, id: 4 }, { x: cx + 30, y: cy, id: 5 }],
+    });
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchMove',
+      touchPoints: [{ x: cx - 75, y: cy, id: 4 }, { x: cx + 75, y: cy, id: 5 }],
+    });
+    await expect(compareBadge).toBeHidden();
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect.poll(() => page.evaluate(() => eval('previewZoom'))).toBeGreaterThan(1.3);
+    await expect(page.locator('#previewResetViewBtn')).toBeVisible();
+  } finally {
+    await context.close();
+  }
+});
+
+test('mobile editing workspace passes axe-core and enforces 44px touch targets', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await uploadJpegs(page, 2);
+  await expect(page.locator('#mobileFilmstrip')).toBeVisible();
+
+  // Verify 44px minimum touch targets on primary mobile chrome
+  const targetSizes = await page.evaluate(() => {
+    const selectors = [
+      '#mobilePhotosBtn',
+      '#mobileUndoBtn',
+      '#mobileRedoBtn',
+      '#mobileMoreBtn',
+      '#mobileDownloadBtn',
+      '#toolBtnFilm',
+      '#toolBtnFrame',
+      '#toolBtnExif',
+      '#filmstrip-item-1',
+      '#mobileFilmstripAddBtn',
+    ];
+    return selectors.map(sel => {
+      const rect = document.querySelector(sel).getBoundingClientRect();
+      return { sel, width: Math.round(rect.width), height: Math.round(rect.height) };
+    });
+  });
+  for (const item of targetSizes) {
+    expect(item.height, `${item.sel} height`).toBeGreaterThanOrEqual(44);
+    expect(item.width, `${item.sel} width`).toBeGreaterThanOrEqual(44);
+  }
+
+  // One-tap filmstrip switches active photo without leaving the editor
+  await page.locator('#filmstrip-item-2').click();
+  await expect(page.locator('#filmstrip-item-2')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#livePreviewCanvas')).toBeVisible();
+
+  // Check axe-core in dark and light themes on mobile editing screen
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(value => document.documentElement.setAttribute('data-theme', value), theme);
+    await page.locator('#toolBtnExif').click();
+    const axe = await new AxeBuilder({ page }).analyze();
+    const serious = axe.violations.filter(v => ['critical', 'serious'].includes(v.impact));
+    expect(serious.map(v => v.id), `${theme} mobile axe: ${JSON.stringify(serious, null, 2)}`).toEqual([]);
+  }
 });
