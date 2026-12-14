@@ -945,6 +945,9 @@
       <canvas id="livePreviewDetailCanvas" class="live-preview-detail" width="0" height="0" aria-hidden="true"></canvas>
       <video id="livePreviewVideo" class="live-preview-video" playsinline></video>
       <div class="preview-error" id="livePreviewError" role="alert" aria-atomic="true" hidden></div>
+      <div class="preview-compare-badge" id="previewCompareBadge" hidden>
+        <span data-i18n="compareBeforeLabel">Before</span>
+      </div>
       <div class="preview-warning" id="previewWarning" role="status" aria-live="polite" aria-atomic="true" hidden>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 2.5 20h19L12 3.5Z"/><path d="M12 10v4.5M12 17.5v.01"/></svg>
         <ul class="preview-warning-list" id="previewWarningList"></ul>
@@ -1042,6 +1045,13 @@
         <button class="zoom-btn" id="zoomInBtn" data-i18n="zoomIn" data-i18n-attr="title,aria-label" title="Zoom in">+</button>
         <div id="zoomRange" role="slider" tabindex="0" aria-orientation="vertical" aria-valuemin="50" aria-valuemax="1200" aria-valuenow="100" aria-valuetext="100%" data-i18n="previewZoom" data-i18n-attr="aria-label"></div>
         <button class="zoom-btn" id="zoomOutBtn" data-i18n="zoomOut" data-i18n-attr="title,aria-label" title="Zoom out">−</button>
+        <button type="button" class="zoom-btn preview-compare-btn" id="previewCompareBtn" aria-pressed="false" hidden disabled data-i18n="compareButtonLabel" data-i18n-attr="title,aria-label" title="Compare before and after (hold Space or press and hold)">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 1.75v12.5"/>
+            <path d="M6 3.5H3.5a1.5 1.5 0 0 0-1.5 1.5v6a1.5 1.5 0 0 0 1.5 1.5H6z" fill="currentColor" stroke="none"/>
+            <path d="M10 3.5h2.5A1.5 1.5 0 0 1 14 5v6a1.5 1.5 0 0 1-1.5 1.5H10"/>
+          </svg>
+        </button>
       </div>
       <button class="preview-reset-view-btn" id="previewResetViewBtn" data-i18n="resetView" inert aria-hidden="true">Reset view</button>
       <!-- Video playback bar (bottom center, shown only when a video is being previewed) -->

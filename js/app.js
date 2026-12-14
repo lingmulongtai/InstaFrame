@@ -7579,13 +7579,28 @@ function setupDropZone() {
     scheduleLivePreview();
   });
 
-  // Touch: single-finger pan + two-finger pinch-to-zoom (whole preview area)
+  // Suppress browser callout, context menu, and drag ghost on active preview media
+  zone.addEventListener('contextmenu', e => {
+    if (!zone.classList.contains('has-preview')) return;
+    if (e.target.closest('input, textarea, [contenteditable="true"], [contenteditable=""]')) return;
+    e.preventDefault();
+  });
+  zone.addEventListener('dragstart', e => {
+    if (!zone.classList.contains('has-preview')) return;
+    if (e.target.closest('input, textarea, [contenteditable="true"], [contenteditable=""]')) return;
+    e.preventDefault();
+  });
+
+  // Touch: single-finger pan + press-and-hold compare + two-finger pinch-to-zoom (whole preview area)
   let _pinching  = false;
   let _pinchDist = 0;
   let _pinchZoom = 1.0;
   let _pinchPan = { x: 0, y: 0 };
   let _pinchMidpoint = { x: 0, y: 0 };
   let _pinchCenter = { x: 0, y: 0 };
+  let _touchPendingPan = false;
+  let _touchComparing = false;
+  let _touchHoldStart = { x: 0, y: 0 };
 
   function _touchDist(t) {
     return Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
@@ -7601,10 +7616,16 @@ function setupDropZone() {
   zone.addEventListener('touchstart', e => {
     if (!zone.classList.contains('has-preview')) return;
     // Skip if touch started on an interactive overlay element
-    if (e.target.closest('button, input, select, a, label, .preview-exif-wrap, .preview-zoom-bar, .preview-quality-wrap, .preview-history-wrap, .preview-reset-view-btn')) return;
-    if (e.touches.length === 2) {
-      // Two fingers → start pinch; cancel any ongoing pan
+    if (e.target.closest('button, input, select, a, label, .preview-exif-wrap, .preview-zoom-bar, .preview-quality-wrap, .preview-history-wrap, .preview-reset-view-btn, .preview-video-bar')) return;
+    if (e.touches.length >= 2) {
+      // Two fingers → start pinch; cancel any ongoing pan or compare hold
+      _cancelCompareTouchHoldTimer();
+      if (_touchComparing) {
+        _touchComparing = false;
+        _setCompareActive(false, 'touch');
+      }
       _panDragging = false;
+      _touchPendingPan = false;
       _pinching    = true;
       _previewGestureActive = true;
       _pinchDist   = _touchDist(e.touches);
@@ -7614,11 +7635,24 @@ function setupDropZone() {
       _pinchCenter = _getPreviewTransformCenter() || _pinchMidpoint;
       e.preventDefault();
     } else if (e.touches.length === 1 && !_pinching) {
-      // One finger → pan
-      _panDragging = true;
-      _previewGestureActive = true;
-      _panStart    = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+      // One finger → wait past small threshold to distinguish press-and-hold compare from pan
+      const touch = e.touches[0];
+      _touchHoldStart = { x: touch.clientX, y: touch.clientY };
+      _panStart    = { x: touch.clientX, y: touch.clientY };
       _panOrigin   = { x: previewPan.x, y: previewPan.y };
+      _panDragging = false;
+      _touchPendingPan = true;
+      _touchComparing = false;
+      _cancelCompareTouchHoldTimer();
+      if (_isFilmCompareAvailable()) {
+        _compareTouchHoldTimer = setTimeout(() => {
+          _compareTouchHoldTimer = null;
+          if (!_touchPendingPan || _pinching || _panDragging) return;
+          _touchPendingPan = false;
+          _touchComparing = true;
+          _setCompareActive(true, 'touch');
+        }, COMPARE_HOLD_MS);
+      }
       e.preventDefault();
     }
   }, { passive: false });
@@ -7644,39 +7678,78 @@ function setupDropZone() {
       );
       setPreviewZoom(nextZoom);
       e.preventDefault();
-    } else if (e.touches.length === 1 && _panDragging) {
-      previewPan.x = _panOrigin.x + (e.touches[0].clientX - _panStart.x);
-      previewPan.y = _panOrigin.y + (e.touches[0].clientY - _panStart.y);
+    } else if (e.touches.length === 1 && (_touchPendingPan || _panDragging)) {
+      const touch = e.touches[0];
+      if (_touchPendingPan) {
+        const moveDist = Math.hypot(touch.clientX - _touchHoldStart.x, touch.clientY - _touchHoldStart.y);
+        if (moveDist < COMPARE_MOVE_THRESHOLD_PX) {
+          e.preventDefault();
+          return;
+        }
+        _cancelCompareTouchHoldTimer();
+        _touchPendingPan = false;
+        _panDragging = true;
+        _previewGestureActive = true;
+        _panStart  = { x: touch.clientX, y: touch.clientY };
+        _panOrigin = { x: previewPan.x, y: previewPan.y };
+      }
+      previewPan.x = _panOrigin.x + (touch.clientX - _panStart.x);
+      previewPan.y = _panOrigin.y + (touch.clientY - _panStart.y);
       applyPreviewTransform();
       updatePreviewViewModifiedState();
+      e.preventDefault();
+    } else if (e.touches.length === 1 && _touchComparing) {
+      const touch = e.touches[0];
+      const moveDist = Math.hypot(touch.clientX - _touchHoldStart.x, touch.clientY - _touchHoldStart.y);
+      if (moveDist > COMPARE_MOVE_THRESHOLD_PX * 2.5) {
+        _touchComparing = false;
+        _setCompareActive(false, 'touch');
+      }
       e.preventDefault();
     }
   }, { passive: false });
 
   zone.addEventListener('touchend', e => {
     if (e.touches.length === 0) {
-      if (_pinching || _panDragging) scheduleLivePreview();
+      _cancelCompareTouchHoldTimer();
+      if (_touchComparing) {
+        _touchComparing = false;
+        _setCompareActive(false, 'touch');
+      }
+      const shouldRefresh = _pinching || _panDragging;
       _panDragging = false;
+      _touchPendingPan = false;
       _pinching    = false;
       _previewGestureActive = false;
+      if (shouldRefresh) scheduleLivePreview();
     } else if (e.touches.length === 1 && _pinching) {
       // Lifted one finger mid-pinch → switch to pan
       _pinching  = false;
       _panDragging = true;
+      _touchPendingPan = false;
       _panStart  = { x: e.touches[0].clientX, y: e.touches[0].clientY };
       _panOrigin = { x: previewPan.x, y: previewPan.y };
     }
   });
 
   zone.addEventListener('touchcancel', () => {
+    _cancelCompareTouchHoldTimer();
+    if (_touchComparing) {
+      _touchComparing = false;
+      _setCompareActive(false, 'touch');
+    }
     const shouldRefresh = _pinching || _panDragging;
     _panDragging = false;
+    _touchPendingPan = false;
     _pinching = false;
     _previewGestureActive = false;
     if (shouldRefresh) scheduleLivePreview();
   });
 
   window.addEventListener('blur', () => {
+    _cancelCompareTouchHoldTimer();
+    _touchComparing = false;
+    _touchPendingPan = false;
     const shouldRefresh = _pinching || _panDragging || _previewGestureActive;
     _panDragging = false;
     _pinching = false;
@@ -8118,15 +8191,67 @@ function setupHistoryControls() {
 
 function _isTypingTarget(target) {
   if (!target) return false;
-  if (target.isContentEditable) return true;
+  if (target.isContentEditable || target.closest?.('[contenteditable="true"], [contenteditable=""]')) return true;
   const tag = target.tagName;
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
 function _isInteractiveShortcutTarget(target) {
   return !!target?.closest?.(
-    'button, a, [role="button"], [role="radio"], [role="tab"], [role="menuitem"], [role="slider"], [role="separator"]'
+    'button, a, summary, [role="button"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="combobox"], [role="listbox"], [role="option"], [role="slider"], [role="separator"]'
   );
+}
+
+function setupCompareControls() {
+  const btn = document.getElementById('previewCompareBtn');
+  if (btn) {
+    let activePointerId = null;
+    const endPointer = event => {
+      if (activePointerId !== null && event?.pointerId != null && event.pointerId !== activePointerId) return;
+      if (activePointerId !== null && btn.hasPointerCapture?.(activePointerId)) {
+        try { btn.releasePointerCapture(activePointerId); } catch (_) {}
+      }
+      activePointerId = null;
+      _setCompareActive(false, 'button');
+    };
+    btn.addEventListener('pointerdown', event => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      if (!_isFilmCompareAvailable()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      activePointerId = event.pointerId;
+      try { btn.setPointerCapture?.(event.pointerId); } catch (_) {}
+      _setCompareActive(true, 'button');
+    });
+    btn.addEventListener('pointerup', endPointer);
+    btn.addEventListener('pointercancel', endPointer);
+    btn.addEventListener('lostpointercapture', endPointer);
+    btn.addEventListener('contextmenu', event => event.preventDefault());
+    btn.addEventListener('keydown', event => {
+      if (event.key !== ' ' && event.code !== 'Space' && event.key !== 'Enter') return;
+      if (!_isFilmCompareAvailable()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      _setCompareActive(true, 'button-key');
+    });
+    btn.addEventListener('keyup', event => {
+      if (event.key !== ' ' && event.code !== 'Space' && event.key !== 'Enter') return;
+      event.preventDefault();
+      event.stopPropagation();
+      _setCompareActive(false, 'button-key');
+    });
+    btn.addEventListener('blur', () => {
+      activePointerId = null;
+      _setCompareActive(false, 'button');
+      _setCompareActive(false, 'button-key');
+    });
+  }
+
+  window.addEventListener('blur', _clearCompareHold);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) _clearCompareHold();
+  });
 }
 
 function setupKeyboardShortcuts() {
@@ -8163,11 +8288,18 @@ function setupKeyboardShortcuts() {
         e.preventDefault();
         removeItem(state.selectedItemId);
       }
+      return;
     }
-    // Space: toggle video play/pause when a video is in preview
-    if (key === ' ') {
+    // Space: hold for before/after compare when film preset is active;
+    // otherwise toggle video play/pause when a video is in preview.
+    if ((key === ' ' || e.code === 'Space') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (_isFilmCompareAvailable()) {
+        e.preventDefault();
+        if (!e.repeat) _setCompareActive(true, 'space');
+        return;
+      }
       const item = getSelectedPreviewItem();
-      if (item && item.isVideo) {
+      if (item && item.isVideo && !e.repeat) {
         e.preventDefault();
         const video = document.getElementById('livePreviewVideo');
         if (video) {
@@ -8179,6 +8311,13 @@ function setupKeyboardShortcuts() {
           }
         }
       }
+    }
+  });
+
+  window.addEventListener('keyup', e => {
+    if ((e.key === ' ' || e.code === 'Space') && _compareHoldSources.has('space')) {
+      e.preventDefault();
+      _setCompareActive(false, 'space');
     }
   });
 }
@@ -9068,6 +9207,7 @@ document.addEventListener('DOMContentLoaded', () => {
   setupShareAppModal();
   setupPreviewQuality();
   setupHistoryControls();
+  setupCompareControls();
   setupKeyboardShortcuts();
   setupMobileTabs();
   // On phones the editor would cover the photo, so it starts collapsed. On
