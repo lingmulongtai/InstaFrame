@@ -3209,8 +3209,7 @@ async function _loadPhotoForExport(item, signal) {
   const previewItem = state.items.find(entry => entry.id === state.selectedItemId) || state.items[0];
   const previewWasShowingItem = previewItem === item;
   if (previewWasShowingItem) {
-    clearTimeout(_livePreviewTimer);
-    _livePreviewTimer = null;
+    _cancelScheduledLivePreview();
     _previewRenderController?.abort();
     _previewRenderController = null;
     _renderSeq += 1;
@@ -4415,9 +4414,16 @@ function applySettings(options = {}) {
 
   if (recordHistory) _recordSettingsHistory(before);
 
+  if (options?.interactive) {
+    _syncCompareAvailability();
+    _syncSamplePrint();
+    scheduleLivePreview({ interactive: true });
+    return;
+  }
+
   saveSettings();
   updateUI();
-  scheduleLivePreview();
+  scheduleLivePreview({ immediate: !!options?.immediate });
 }
 
 function _syncDomWithStateSettings() {
@@ -5247,6 +5253,19 @@ function setupShareAppModal() {
 
 
 let _livePreviewTimer = null;
+let _livePreviewRafId = null;
+let _interactiveDragInFlight = false;
+let _interactiveDragDirty = false;
+let _activeSliderDrags = 0;
+const INTERACTIVE_PREVIEW_MAX_PX_MOBILE = 800;
+const INTERACTIVE_PREVIEW_MAX_PX_DESKTOP = 1280;
+
+function _getInteractivePreviewLongEdge(pane) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  const cssLongest = Math.max(pane?.clientWidth || 0, pane?.clientHeight || 0, 320);
+  const cap = _usesMobileLayout() ? INTERACTIVE_PREVIEW_MAX_PX_MOBILE : INTERACTIVE_PREVIEW_MAX_PX_DESKTOP;
+  return Math.min(PREVIEW_LAYOUT_LONG_EDGE, Math.max(480, Math.min(cap, Math.round(cssLongest * dpr))));
+}
 
 function _waitForPreviewResource(promise, signal) {
   if (signal.aborted) return Promise.reject(new DOMException('Preview cancelled', 'AbortError'));
@@ -5271,16 +5290,53 @@ function _waitForPreviewResource(promise, signal) {
   });
 }
 
-function scheduleLivePreview() {
+function _cancelScheduledLivePreview() {
+  clearTimeout(_livePreviewTimer);
+  _livePreviewTimer = null;
+  if (_livePreviewRafId !== null) {
+    cancelAnimationFrame(_livePreviewRafId);
+    _livePreviewRafId = null;
+  }
+  _interactiveDragDirty = false;
+}
+
+function scheduleLivePreview({ interactive = false, immediate = false } = {}) {
   if (_pageResourcesReleased) {
-    clearTimeout(_livePreviewTimer);
-    _livePreviewTimer = null;
+    _cancelScheduledLivePreview();
     _previewRenderController?.abort();
     _previewRenderController = null;
     _renderSeq += 1;
     return;
   }
-  clearTimeout(_livePreviewTimer);
+  if (interactive) {
+    clearTimeout(_livePreviewTimer);
+    _livePreviewTimer = null;
+    if (_interactiveDragInFlight) {
+      _interactiveDragDirty = true;
+      return;
+    }
+    if (_livePreviewRafId !== null) return;
+    _livePreviewRafId = requestAnimationFrame(() => {
+      _livePreviewRafId = null;
+      if (_pageResourcesReleased) return;
+      _interactiveDragInFlight = true;
+      _interactiveDragDirty = false;
+      const task = renderLivePreview({ interactive: true });
+      _activeLivePreviewPromise = task;
+      task
+        .catch(_handleLivePreviewRenderFailure)
+        .finally(() => {
+          if (_activeLivePreviewPromise === task) _activeLivePreviewPromise = null;
+          _interactiveDragInFlight = false;
+          if (_interactiveDragDirty && _activeSliderDrags > 0 && !_pageResourcesReleased) {
+            _interactiveDragDirty = false;
+            scheduleLivePreview({ interactive: true });
+          }
+        });
+    });
+    return;
+  }
+  _cancelScheduledLivePreview();
   if (_videoPreviewItemId !== null) _cancelVideoCanvasPreviewFrame();
   _previewRenderController?.abort();
   _previewRenderController = null;
@@ -5288,12 +5344,11 @@ function scheduleLivePreview() {
   // to begin. A removed item must not be able to finish during this window and
   // reinsert a large canvas into the preview cache.
   _renderSeq += 1;
-  // HTML preview updates are near-instant; canvas still needs debounce
-  _livePreviewTimer = setTimeout(() => {
+  const run = () => {
     _livePreviewTimer = null;
     const overlayKey = _videoThumbnailOverlayKey();
     state.items.filter(item => item.isVideo).forEach(item => _refreshVideoThumbnail(item, overlayKey));
-    const task = renderLivePreview();
+    const task = renderLivePreview({ interactive: false });
     _activeLivePreviewPromise = task;
     task
       .then(() => { if (_spatialPreview.on) return _refreshSpatialPreview(); })
@@ -5301,7 +5356,8 @@ function scheduleLivePreview() {
       .finally(() => {
         if (_activeLivePreviewPromise === task) _activeLivePreviewPromise = null;
       });
-  }, 80);
+  };
+  _livePreviewTimer = setTimeout(run, immediate ? 0 : 80);
 }
 
 // ─── Video Preview Bar ────────────────────────────────────────────────────────
@@ -5805,7 +5861,7 @@ async function _decodePreviewImage(item, signal, retainUncached) {
 }
 
 /** Draw a rendered frame canvas into the live-preview canvas, DPR-aware. */
-function _drawFrameToCanvas(canvas, pane, emptyEl, src) {
+function _drawFrameToCanvas(canvas, pane, emptyEl, src, { interactive = false } = {}) {
   const areaW = Math.max(pane.clientWidth  - 40, 80);
   const areaH = Math.max(pane.clientHeight - 40, 60);
   const ratio = src.height / src.width;
@@ -5817,7 +5873,9 @@ function _drawFrameToCanvas(canvas, pane, emptyEl, src) {
   dispH = Math.max(dispH, 60);
 
   const backing = _getLivePreviewBackingScale(dispW, dispH);
-  const backingScale = backing.scale;
+  const backingScale = interactive
+    ? Math.min(backing.scale, Math.min(window.devicePixelRatio || 1, 1.5))
+    : backing.scale;
 
   _resizeCanvasBackingStore(
     canvas,
@@ -5832,6 +5890,8 @@ function _drawFrameToCanvas(canvas, pane, emptyEl, src) {
   canvas.dataset.compositionWidth = String(src.width);
   canvas.dataset.compositionHeight = String(src.height);
   canvas.dataset.previewSourceLimit = src.dataset.previewSourceLimit || '';
+  if (interactive) canvas.dataset.previewInteractive = 'true';
+  else delete canvas.dataset.previewInteractive;
 
   try {
     const ctx = canvas.getContext('2d');
@@ -6329,7 +6389,7 @@ function _startVideoCanvasPreview(item) {
   draw();
 }
 
-async function renderLivePreview() {
+async function renderLivePreview({ interactive = false } = {}) {
   const pane    = document.getElementById('dropZone');
   const canvas  = document.getElementById('livePreviewCanvas');
   const emptyEl = document.getElementById('previewEmpty');
@@ -6449,12 +6509,14 @@ async function renderLivePreview() {
   }
 
   // Cache miss: show any stale frame for this item as a placeholder while re-rendering
-  for (const [k, c] of _frameCache) {
-    if (k.startsWith(`${item.id}|`)) {
-      _drawFrameToCanvas(canvas, pane, emptyEl, c);
-      applyPreviewTransform();
-      _drawVisiblePreviewDetail(canvas, pane, c);
-      break;
+  if (!interactive) {
+    for (const [k, c] of _frameCache) {
+      if (k.startsWith(`${item.id}|`)) {
+        _drawFrameToCanvas(canvas, pane, emptyEl, c);
+        applyPreviewTransform();
+        _drawVisiblePreviewDetail(canvas, pane, c);
+        break;
+      }
     }
   }
 
@@ -6475,18 +6537,32 @@ async function renderLivePreview() {
     let mapOverlayImg = null;
     if (state.settings.showMapOverlay && state.settings.showLocation &&
         item.exif && item.exif.latitude != null && item.exif.longitude != null) {
-      mapOverlayImg = await _fetchMapOverlayImage(item.exif.latitude, item.exif.longitude, 13, signal);
+      if (interactive) {
+        const token = getMapboxToken();
+        const key = `${token ? 'mapbox' : 'osm'},${item.exif.latitude.toFixed(4)},${item.exif.longitude.toFixed(4)},13`;
+        mapOverlayImg = _mapImgCache.get(key) || null;
+      } else {
+        mapOverlayImg = await _fetchMapOverlayImage(item.exif.latitude, item.exif.longitude, 13, signal);
+      }
     }
 
+    const previewMaxPx = interactive ? _getInteractivePreviewLongEdge(pane) : PREVIEW_LAYOUT_LONG_EDGE;
     rendered = await FrameEngine.renderFrameWhenReady(
       previewImage, item.exif, state.settings,
-      { maxPreviewPx: PREVIEW_LAYOUT_LONG_EDGE, mapOverlayImg, signal });
+      { maxPreviewPx: previewMaxPx, mapOverlayImg, signal, filmCache: !interactive });
 
-    rendered.dataset.previewSourceLimit = String(PREVIEW_LAYOUT_LONG_EDGE);
+    rendered.dataset.previewSourceLimit = String(previewMaxPx);
 
     if (signal.aborted || seq !== _renderSeq) {
       rendered.width = 0;
       rendered.height = 0;
+      return;
+    }
+
+    if (interactive) {
+      _drawFrameToCanvas(canvas, pane, emptyEl, rendered, { interactive: true });
+      applyPreviewTransform();
+      _clearLivePreviewDetail();
       return;
     }
 
@@ -7815,13 +7891,15 @@ function _isDevHost() {
 }
 
 function setupSettingsListeners() {
-  const bindRangeControl = (id, valId, fmt, onValueChange, expectedUnit = '') => {
+  const bindRangeControl = (id, valId, fmt, onValueChange, expectedUnit = '', onCommit = null) => {
     const el    = document.getElementById(id);
     const valEl = document.getElementById(valId);
     if (!el) return;
 
     let pointerGesture = false;
     let keyboardGesture = false;
+    let dragCounted = false;
+    let changedDuringPointer = false;
     let gestureBefore = null;
     const beginGesture = () => {
       if (!gestureBefore) gestureBefore = _createSettingsSnapshot();
@@ -7834,16 +7912,29 @@ function setupSettingsListeners() {
 
     el.addEventListener('pointerdown', () => {
       pointerGesture = true;
+      changedDuringPointer = false;
+      if (!dragCounted) {
+        dragCounted = true;
+        _activeSliderDrags += 1;
+      }
       beginGesture();
     });
     const finishPointerGesture = () => {
       if (!pointerGesture) return;
       pointerGesture = false;
+      if (dragCounted) {
+        dragCounted = false;
+        _activeSliderDrags = Math.max(0, _activeSliderDrags - 1);
+      }
+      const hadChanges = changedDuringPointer;
+      changedDuringPointer = false;
       commitGesture();
+      if (hadChanges && onCommit) onCommit();
     };
     el.addEventListener('pointerup', finishPointerGesture);
     el.addEventListener('pointercancel', finishPointerGesture);
     el.addEventListener('lostpointercapture', finishPointerGesture);
+    el.addEventListener('change', finishPointerGesture);
     const rangeKeys = new Set([
       'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
       'Home', 'End', 'PageUp', 'PageDown',
@@ -7859,7 +7950,7 @@ function setupSettingsListeners() {
       commitGesture();
     });
     el.addEventListener('blur', () => {
-      pointerGesture = false;
+      finishPointerGesture();
       keyboardGesture = false;
       commitGesture();
     });
@@ -7868,7 +7959,8 @@ function setupSettingsListeners() {
       if (valEl) valEl.textContent = fmt(el.value);
       const grouped = pointerGesture || keyboardGesture;
       if (grouped) beginGesture();
-      onValueChange(el.value, { recordHistory: !grouped });
+      if (pointerGesture) changedDuringPointer = true;
+      onValueChange(el.value, { recordHistory: !grouped, interactive: pointerGesture });
     });
 
     // Double click slider track/thumb to reset to its default value.
@@ -7940,6 +8032,12 @@ function setupSettingsListeners() {
     });
   };
 
+  const commitVisualRange = () => {
+    saveSettings();
+    updateUI();
+    scheduleLivePreview({ immediate: true });
+  };
+
   [
     ['thicknessRange',          'thicknessRangeVal',          v => parseFloat(v).toFixed(1) + '×', '×'],
     ['imageOffsetRange',        'imageOffsetRangeVal',        v => parseFloat(v).toFixed(0) + '%', '%'],
@@ -7951,7 +8049,9 @@ function setupSettingsListeners() {
     ['mapOverlayOpacityRange',  'mapOverlayOpacityVal',       v => v + '%',                         '%'],
     ['watermarkSize',            'watermarkSizeVal',           v => v + '%',                         '%'],
     ['watermarkOpacity',         'watermarkOpacityVal',        v => v + '%',                         '%'],
-  ].forEach(([id, valId, fmt, unit]) => bindRangeControl(id, valId, fmt, (_value, options) => applySettings(options), unit));
+  ].forEach(([id, valId, fmt, unit]) => bindRangeControl(
+    id, valId, fmt, (_value, options) => applySettings(options), unit, commitVisualRange
+  ));
 
   // Frame color radios (standard swatches)
   document.querySelectorAll('input[name="frameColor"]').forEach(radio => {
@@ -8040,7 +8140,9 @@ function setupSettingsListeners() {
   [
     ['blurRadiusRange',     'blurRadiusVal',     v => v + 'px', 'px'],
     ['blurBrightnessRange', 'blurBrightnessVal', v => v + '%',  '%'],
-  ].forEach(([id, valId, fmt, unit]) => bindRangeControl(id, valId, fmt, (_value, options) => applySettings(options), unit));
+  ].forEach(([id, valId, fmt, unit]) => bindRangeControl(
+    id, valId, fmt, (_value, options) => applySettings(options), unit, commitVisualRange
+  ));
 
   const blurStyleEl = document.getElementById('blurStyleSelect');
   if (blurStyleEl) blurStyleEl.addEventListener('change', applySettings);
@@ -8048,7 +8150,10 @@ function setupSettingsListeners() {
   // Film preset selector and strength slider
   const filmPresetEl = document.getElementById('filmPresetSelect');
   if (filmPresetEl) filmPresetEl.addEventListener('change', applySettings);
-  bindRangeControl('filmStrengthRange', 'filmStrengthVal', v => v + '%', (_value, options) => applySettings(options), '%');
+  bindRangeControl(
+    'filmStrengthRange', 'filmStrengthVal', v => v + '%',
+    (_value, options) => applySettings(options), '%', commitVisualRange
+  );
 
   // Location icon picker
   const iconButtons = [...document.querySelectorAll('.icon-pick-btn')];
@@ -9075,8 +9180,9 @@ function _releasePageResources(event) {
   // applyLiveExifEdit schedules a preview render, which is cancelled below so
   // released Canvas and Blob resources cannot be recreated while suspended.
   _flushLiveExifEdit();
-  clearTimeout(_livePreviewTimer);
-  _livePreviewTimer = null;
+  _cancelScheduledLivePreview();
+  _activeSliderDrags = 0;
+  _interactiveDragInFlight = false;
   _renderSeq += 1;
   const activeExportController = _activeExportController;
   _activeExportController = null;
