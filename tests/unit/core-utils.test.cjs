@@ -158,17 +158,16 @@ test('the published page has a self-only CSP with no inline handlers or styles',
 
 test('mobile layout prefers the dynamic viewport and reserves the safe area', () => {
   const css = fs.readFileSync(path.resolve(__dirname, '../../css/style.css'), 'utf8');
-  const fallback = 'height: calc(100vh - var(--tab-bar-h));';
-  const dynamic = 'height: calc(100dvh - var(--tab-bar-h));';
+  const fallback = 'height: 100vh;';
+  const dynamic = 'height: 100dvh;';
   assert.ok(css.indexOf(fallback) >= 0);
   assert.ok(css.indexOf(dynamic) > css.indexOf(fallback));
   for (const side of ['top', 'right', 'bottom', 'left']) {
     assert.match(css, new RegExp(`--safe-area-${side}:\\s*env\\(safe-area-inset-${side}, 0px\\)`));
   }
-  assert.match(css, /--tab-bar-h:\s*calc\(56px \+ var\(--safe-area-bottom\)\)/);
-  assert.match(css, /\.mobile-tab-bar\s*\{[^}]*height:\s*var\(--tab-bar-h\)[^}]*padding:[^;}]*var\(--safe-area-right\)[^;}]*var\(--safe-area-bottom\)[^;}]*var\(--safe-area-left\)/s);
-  assert.match(css, /\.app-shell\s*\{[^}]*padding:\s*var\(--safe-area-top\) var\(--safe-area-right\) 0 var\(--safe-area-left\)/s);
-  assert.match(css, /\.sidebar\s*\{[^}]*top:\s*var\(--safe-area-top\)[^}]*left:\s*var\(--safe-area-left\)[^}]*right:\s*var\(--safe-area-right\)/s);
+  assert.match(css, /\.app-shell[^{]*\{[^}]*padding:\s*var\(--safe-area-top\) var\(--safe-area-right\) 0 var\(--safe-area-left\)/s);
+  assert.match(css, /\.sidebar-scroll\s*\{[^}]*padding:[^;}]*var\(--safe-area-bottom\)/s);
+  assert.match(css, /body\[data-mobile-sheet="photos"\]\s+\.photos-panel\s*\{[^}]*left:\s*var\(--safe-area-left\)[^}]*right:\s*var\(--safe-area-right\)[^}]*padding-bottom:\s*var\(--safe-area-bottom\)/s);
 });
 
 test('exposure times parse camera fractions and format like camera labels', () => {

@@ -89,7 +89,11 @@ const SETTINGS_HISTORY_LIMIT = 80;
 const _settingsUndoStack = [];
 const _settingsRedoStack = [];
 let _historyLocked = false;
-let _updateMobileEmptyOverlay = null; // set by setupMobileTabs, called from updateUI
+let _syncMobileEditorState = null; // set by setupMobileEditor, called from updateUI / settings sync
+let _mobileActiveTool = 'film';
+let _mobileOpenSheet = null; // null | 'photos' | 'more'
+let _mobileVideoExportManual = null; // null (auto) | true | false
+let _setDesktopCustomizeOpen = null; // set by setupCustomizePanel
 const MAX_EDITABLE_RANGE_INPUT_LENGTH = 64;
 const MAX_SOURCE_ITEMS = 50;
 const MAX_SINGLE_SOURCE_BYTES = 256 * 1024 * 1024;
@@ -289,16 +293,16 @@ function updatePreviewViewModifiedState() {
 function _syncPreviewControlAvailability() {
   const zone = document.getElementById('dropZone');
   if (!zone) return;
+  const mobile = _usesMobileLayout();
   const hasPreview = zone.classList.contains('has-preview');
   const hasVideo = hasPreview && zone.classList.contains('has-video');
   const viewModified = hasPreview && zone.classList.contains('view-modified');
-  const mobileExifOpen = _usesMobileLayout()
-    && document.getElementById('previewExifWrap')?.classList.contains('exif-open');
+  const hasSpatialToggle = hasPreview && !hasVideo && _isSpatialItem(getSelectedPreviewItem());
   const availability = [
-    ['previewHistoryWrap', hasPreview],
-    ['previewQualityWrap', hasPreview && !hasVideo],
-    ['previewExifWrap', hasPreview],
-    ['previewZoomBar', hasPreview && !mobileExifOpen],
+    ['previewHistoryWrap', hasPreview && !mobile],
+    ['previewQualityWrap', hasPreview && !hasVideo && (!mobile || hasSpatialToggle)],
+    ['previewExifWrap', hasPreview && !mobile],
+    ['previewZoomBar', hasPreview && !mobile],
     ['previewResetViewBtn', viewModified],
     ['previewVideoBar', hasVideo],
   ];
@@ -311,11 +315,14 @@ function _syncPreviewControlAvailability() {
     element.inert = !available;
     element.setAttribute('aria-hidden', String(!available));
   }
+  _syncCompareAvailability();
   if (!moveFocus) return;
   const fallback = hasVideo
     ? document.getElementById('videoPlayPauseBtn')
     : hasPreview
-      ? document.getElementById('previewQualityBtn')
+      ? (mobile
+          ? document.querySelector('#mobileToolStrip .mobile-tool-btn.active') || document.getElementById('mobileDownloadBtn')
+          : document.getElementById('previewQualityBtn'))
       : document.querySelector('.image-card.selected-preview .card-preview, .image-card .card-preview')
         || _getEmptyImportFocusTarget();
   fallback?.focus();
@@ -324,11 +331,19 @@ function _syncPreviewControlAvailability() {
 function updateHistoryButtons() {
   const undoBtn = document.getElementById('undoEditBtn');
   const redoBtn = document.getElementById('redoEditBtn');
+  const mobileUndoBtn = document.getElementById('mobileUndoBtn');
+  const mobileRedoBtn = document.getElementById('mobileRedoBtn');
   const active = document.activeElement;
-  if (undoBtn) undoBtn.disabled = _settingsUndoStack.length === 0;
-  if (redoBtn) redoBtn.disabled = _settingsRedoStack.length === 0;
-  if (active === undoBtn && undoBtn.disabled && redoBtn && !redoBtn.disabled) redoBtn.focus();
-  if (active === redoBtn && redoBtn.disabled && undoBtn && !undoBtn.disabled) undoBtn.focus();
+  const undoDisabled = _settingsUndoStack.length === 0;
+  const redoDisabled = _settingsRedoStack.length === 0;
+  if (undoBtn) undoBtn.disabled = undoDisabled;
+  if (redoBtn) redoBtn.disabled = redoDisabled;
+  if (mobileUndoBtn) mobileUndoBtn.disabled = undoDisabled;
+  if (mobileRedoBtn) mobileRedoBtn.disabled = redoDisabled;
+  if (active === undoBtn && undoDisabled && redoBtn && !redoDisabled) redoBtn.focus();
+  if (active === redoBtn && redoDisabled && undoBtn && !undoDisabled) undoBtn.focus();
+  if (active === mobileUndoBtn && undoDisabled && mobileRedoBtn && !redoDisabled) mobileRedoBtn.focus();
+  if (active === mobileRedoBtn && redoDisabled && mobileUndoBtn && !undoDisabled) mobileUndoBtn.focus();
 }
 
 // ─── Preview caches ───────────────────────────────────────────────────────────
@@ -353,6 +368,356 @@ const _videoThumbnailSources = new WeakMap();
 let   _exportProgressPreviousFocus = null;
 let   _lastProgressAnnouncement = -1;
 
+// ─── Before/after film compare state ──────────────────────────────────────────
+const COMPARE_HOLD_MS = 250;
+const COMPARE_MOVE_THRESHOLD_PX = 10;
+const MAX_COMPARE_BEFORE_PIXELS = 16_000_000;
+const _compareHoldSources = new Set();
+let _compareShown = false;
+let _compareTouchHoldTimer = null;
+const _compareCache = {
+  itemId: null,
+  beforeHash: '',
+  afterHash: '',
+  beforeCanvas: null,
+  ownsBeforeCanvas: false,
+  afterCanvas: null,
+  ownsAfterCanvas: false,
+  videoPausedAfterCanvas: null,
+  videoPausedKey: '',
+  prewarmController: null,
+};
+
+function _beforeSettings(settings = state.settings) {
+  return { ...settings, filmPreset: 'off', filmStrength: 0 };
+}
+
+function _isFilmCompareAvailable() {
+  if (typeof FilmLook === 'undefined' || !FilmLook.isActive(state.settings)) return false;
+  if (!state.items.length) return false;
+  const zone = document.getElementById('dropZone');
+  if (!zone || !zone.classList.contains('has-preview')) return false;
+  const errorEl = document.getElementById('livePreviewError');
+  if (errorEl && !errorEl.hidden) return false;
+  return true;
+}
+
+function _isCompareActive() {
+  return _compareShown && _isFilmCompareAvailable();
+}
+
+function _releaseCompareCanvas(canvas, owned) {
+  if (owned && canvas) {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+function _clearCompareCache({ keepBefore = false } = {}) {
+  _compareCache.prewarmController?.abort();
+  _compareCache.prewarmController = null;
+  if (!keepBefore) {
+    _releaseCompareCanvas(_compareCache.beforeCanvas, _compareCache.ownsBeforeCanvas);
+    _compareCache.beforeCanvas = null;
+    _compareCache.beforeHash = '';
+    _compareCache.ownsBeforeCanvas = false;
+    _compareCache.itemId = null;
+  }
+  _releaseCompareCanvas(_compareCache.afterCanvas, _compareCache.ownsAfterCanvas);
+  _compareCache.afterCanvas = null;
+  _compareCache.afterHash = '';
+  _compareCache.ownsAfterCanvas = false;
+  if (_compareCache.videoPausedAfterCanvas) {
+    _compareCache.videoPausedAfterCanvas.width = 0;
+    _compareCache.videoPausedAfterCanvas.height = 0;
+    _compareCache.videoPausedAfterCanvas = null;
+  }
+  _compareCache.videoPausedKey = '';
+}
+
+function _cancelCompareTouchHoldTimer() {
+  if (_compareTouchHoldTimer !== null) {
+    clearTimeout(_compareTouchHoldTimer);
+    _compareTouchHoldTimer = null;
+  }
+}
+
+function _syncCompareIndicators() {
+  const active = _isCompareActive();
+  const zone = document.getElementById('dropZone');
+  const badge = document.getElementById('previewCompareBadge');
+  const btn = document.getElementById('previewCompareBtn');
+  if (zone) zone.classList.toggle('is-comparing', active);
+  if (badge) badge.hidden = !active;
+  if (btn) {
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  }
+}
+
+function _syncCompareAvailability() {
+  const available = _isFilmCompareAvailable();
+  const btn = document.getElementById('previewCompareBtn');
+  if (btn) {
+    if (!available && document.activeElement === btn) {
+      document.getElementById('zoomLabel')?.focus();
+    }
+    btn.hidden = !available;
+    btn.disabled = !available;
+  }
+  if (!available && (_compareShown || _compareHoldSources.size > 0)) {
+    _clearCompareHold();
+  } else {
+    _syncCompareIndicators();
+  }
+}
+
+function _setCompareActive(active, source) {
+  if (active) {
+    if (!_isFilmCompareAvailable()) return;
+    if (document.querySelector('.map-modal.open')) return;
+    _compareHoldSources.add(source || 'default');
+  } else if (source) {
+    _compareHoldSources.delete(source);
+  } else {
+    _compareHoldSources.clear();
+  }
+  const next = _compareHoldSources.size > 0 && _isFilmCompareAvailable();
+  if (next === _compareShown) {
+    _syncCompareIndicators();
+    return;
+  }
+  _compareShown = next;
+  _syncCompareIndicators();
+  _applyComparePreviewState();
+}
+
+function _clearCompareHold() {
+  _cancelCompareTouchHoldTimer();
+  const wasShown = _compareShown;
+  _compareHoldSources.clear();
+  _compareShown = false;
+  _syncCompareIndicators();
+  if (wasShown) _applyComparePreviewState();
+}
+
+function _snapshotCanvas(source) {
+  if (!source || !(source.width > 0 && source.height > 0)) return null;
+  const copy = document.createElement('canvas');
+  copy.width = source.width;
+  copy.height = source.height;
+  const ctx = copy.getContext('2d');
+  if (!ctx) {
+    copy.width = 0;
+    copy.height = 0;
+    return null;
+  }
+  ctx.drawImage(source, 0, 0, copy.width, copy.height);
+  return copy;
+}
+
+function _drawCanvasSwapFast(canvas, pane, emptyEl, src) {
+  if (!canvas || !pane || !src || !(src.width > 0 && src.height > 0)) return false;
+  const sameComposition = canvas.width > 0 && canvas.height > 0 && canvas.style.display === 'block' &&
+    canvas.dataset.compositionWidth === String(src.width) &&
+    canvas.dataset.compositionHeight === String(src.height);
+  const sameBacking = canvas.width > 0 && canvas.height > 0 && canvas.style.display === 'block' &&
+    canvas.width === src.width && canvas.height === src.height;
+  if (sameComposition || sameBacking) {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return false;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
+    if (sameComposition) {
+      _clearLivePreviewDetail();
+      _drawVisiblePreviewDetail(canvas, pane, src);
+    } else {
+      _clearLivePreviewDetail();
+    }
+    return true;
+  }
+  _drawFrameToCanvas(canvas, pane, emptyEl, src);
+  applyPreviewTransform();
+  _drawVisiblePreviewDetail(canvas, pane, src);
+  return true;
+}
+
+function _bindCompareAfter(item, afterHash, afterCanvas, { retained = true } = {}) {
+  if (!item || item.isVideo || !_isFilmCompareAvailable()) {
+    _clearCompareCache();
+    return;
+  }
+  const beforeHash = `${item.id}|${_previewSettingsHash(_beforeSettings())}`;
+  const keepBefore = _compareCache.itemId === item.id &&
+    _compareCache.beforeHash === beforeHash &&
+    _compareCache.beforeCanvas?.width > 0 &&
+    _compareCache.beforeCanvas?.height > 0;
+  _clearCompareCache({ keepBefore });
+  _compareCache.itemId = item.id;
+  _compareCache.beforeHash = beforeHash;
+  _compareCache.afterHash = afterHash;
+
+  if (retained && afterCanvas?.width > 0 && afterCanvas?.height > 0) {
+    _compareCache.afterCanvas = afterCanvas;
+    _compareCache.ownsAfterCanvas = false;
+  } else {
+    const liveCanvas = document.getElementById('livePreviewCanvas');
+    const snap = _snapshotCanvas(liveCanvas);
+    if (snap) {
+      _compareCache.afterCanvas = snap;
+      _compareCache.ownsAfterCanvas = true;
+    }
+  }
+
+  if (!keepBefore) {
+    const cachedBefore = _frameCache.get(beforeHash);
+    if (cachedBefore && cachedBefore.width > 0 && cachedBefore.height > 0) {
+      _compareCache.beforeCanvas = cachedBefore;
+      _compareCache.ownsBeforeCanvas = false;
+    }
+  }
+}
+
+async function _prewarmCompareBefore(item, {
+  previewImage = null,
+  mapOverlayImg = null,
+  afterCanvas = null,
+} = {}) {
+  if (!item || item.isVideo || !_isFilmCompareAvailable() || _pageResourcesReleased) return;
+  const beforeHash = `${item.id}|${_previewSettingsHash(_beforeSettings())}`;
+  if (_compareCache.itemId === item.id &&
+      _compareCache.beforeHash === beforeHash &&
+      _compareCache.beforeCanvas?.width > 0 &&
+      _compareCache.beforeCanvas?.height > 0) {
+    return;
+  }
+  const cachedBefore = _frameCache.get(beforeHash);
+  if (cachedBefore && cachedBefore.width > 0 && cachedBefore.height > 0) {
+    if (_compareCache.itemId === item.id && _compareCache.beforeHash === beforeHash) {
+      _releaseCompareCanvas(_compareCache.beforeCanvas, _compareCache.ownsBeforeCanvas);
+      _compareCache.beforeCanvas = cachedBefore;
+      _compareCache.ownsBeforeCanvas = false;
+    }
+    return;
+  }
+
+  _compareCache.prewarmController?.abort();
+  const controller = new AbortController();
+  const { signal } = controller;
+  _compareCache.prewarmController = controller;
+  let loadedImg = previewImage;
+  let releaseLoaded = false;
+  let renderedBefore = null;
+  try {
+    if (!loadedImg) {
+      loadedImg = await _waitForPreviewResource(_loadPreviewImage(item), signal);
+      releaseLoaded = _imgCache.get(item.id)?.img !== loadedImg;
+    }
+    if (signal.aborted || _pageResourcesReleased || getSelectedPreviewItem() !== item) return;
+    let overlay = mapOverlayImg;
+    if (!overlay && state.settings.showMapOverlay && state.settings.showLocation &&
+        item.exif && item.exif.latitude != null && item.exif.longitude != null) {
+      overlay = await _fetchMapOverlayImage(item.exif.latitude, item.exif.longitude, 13, signal);
+    }
+    if (signal.aborted || _pageResourcesReleased || getSelectedPreviewItem() !== item) return;
+
+    const liveCanvas = document.getElementById('livePreviewCanvas');
+    const afterPixels = afterCanvas ? afterCanvas.width * afterCanvas.height : 0;
+    const useFullLayout = afterPixels > 0 && afterPixels <= MAX_COMPARE_BEFORE_PIXELS;
+    const maxPx = useFullLayout
+      ? PREVIEW_LAYOUT_LONG_EDGE
+      : Math.min(PREVIEW_LAYOUT_LONG_EDGE, Math.max(960, liveCanvas?.width || 0, liveCanvas?.height || 0));
+
+    renderedBefore = await FrameEngine.renderFrameWhenReady(
+      loadedImg,
+      item.exif,
+      _beforeSettings(),
+      { maxPreviewPx: maxPx, mapOverlayImg: overlay, signal }
+    );
+    if (signal.aborted || _pageResourcesReleased || getSelectedPreviewItem() !== item) {
+      renderedBefore.width = 0;
+      renderedBefore.height = 0;
+      return;
+    }
+    const currentBeforeHash = `${item.id}|${_previewSettingsHash(_beforeSettings())}`;
+    if (currentBeforeHash !== beforeHash || !_isFilmCompareAvailable()) {
+      renderedBefore.width = 0;
+      renderedBefore.height = 0;
+      return;
+    }
+    _releaseCompareCanvas(_compareCache.beforeCanvas, _compareCache.ownsBeforeCanvas);
+    _compareCache.itemId = item.id;
+    _compareCache.beforeHash = beforeHash;
+    _compareCache.beforeCanvas = renderedBefore;
+    _compareCache.ownsBeforeCanvas = true;
+    renderedBefore = null;
+    if (_isCompareActive()) _applyComparePreviewState();
+  } catch (error) {
+    if (error?.name !== 'AbortError') {
+      // Compare prewarm is opportunistic; never surface an error over a working preview.
+    }
+  } finally {
+    if (renderedBefore) {
+      renderedBefore.width = 0;
+      renderedBefore.height = 0;
+    }
+    if (releaseLoaded && loadedImg) _releaseDecodedImageSource(loadedImg);
+    if (_compareCache.prewarmController === controller) _compareCache.prewarmController = null;
+  }
+}
+
+function _applyComparePreviewState() {
+  const item = getSelectedPreviewItem();
+  const canvas = document.getElementById('livePreviewCanvas');
+  const pane = document.getElementById('dropZone');
+  const emptyEl = document.getElementById('previewEmpty');
+  if (!item || !canvas || !pane || !pane.classList.contains('has-preview')) return;
+
+  const showingBefore = _isCompareActive();
+
+  if (item.isVideo) {
+    _redrawLiveVideoFrameNow();
+    return;
+  }
+
+  if (_spatialPreview.on && _isSpatialItem(item)) {
+    _drawSpatialWiggleFrame({ advance: false });
+    return;
+  }
+
+  const beforeHash = `${item.id}|${_previewSettingsHash(_beforeSettings())}`;
+  const afterHash = `${item.id}|${_previewSettingsHash()}`;
+
+  if (showingBefore) {
+    const beforeSrc = (_compareCache.itemId === item.id &&
+        _compareCache.beforeHash === beforeHash &&
+        _compareCache.beforeCanvas?.width > 0)
+      ? _compareCache.beforeCanvas
+      : _frameCache.get(beforeHash);
+    if (beforeSrc && beforeSrc.width > 0 && beforeSrc.height > 0) {
+      _drawCanvasSwapFast(canvas, pane, emptyEl, beforeSrc);
+    } else {
+      void _prewarmCompareBefore(item);
+    }
+    return;
+  }
+
+  const afterSrc = (_compareCache.itemId === item.id &&
+      _compareCache.afterHash === afterHash &&
+      _compareCache.afterCanvas?.width > 0)
+    ? _compareCache.afterCanvas
+    : (!_isSpatialItem(item) && item.status === 'done' && item.canvas?.width > 0)
+      ? item.canvas
+      : _frameCache.get(afterHash);
+  if (afterSrc && afterSrc.width > 0 && afterSrc.height > 0) {
+    _drawCanvasSwapFast(canvas, pane, emptyEl, afterSrc);
+  } else {
+    scheduleLivePreview();
+  }
+}
+
 // ─── Video canvas preview loop ────────────────────────────────────────────────
 let _videoPreviewFrameHandle = null;
 let _videoPreviewFrameMode = null; // 'video', 'animation', or 'timeout'
@@ -374,13 +739,14 @@ let _destructiveConfirmPreviousFocus = null;
 function _syncModalBackgroundInert() {
   const modalOpen = !!document.querySelector('.map-modal.open');
   const appShell = document.querySelector('.app-shell');
-  const mobileTabBar = document.getElementById('mobileTabBar');
+  const sheetBackdrop = document.getElementById('mobileSheetBackdrop');
   if (appShell) appShell.inert = modalOpen;
-  if (mobileTabBar) mobileTabBar.inert = modalOpen;
+  if (sheetBackdrop) sheetBackdrop.inert = modalOpen;
 }
 
 function _setModalOpen(modal, open) {
   if (!modal) return;
+  if (open) _clearCompareHold();
   modal.classList.toggle('open', open);
   _syncModalBackgroundInert();
 }
@@ -389,16 +755,25 @@ function _restoreModalTriggerFocus(target) {
   if (!target?.isConnected || typeof target.focus !== 'function') return;
   const restore = () => {
     if (!target.isConnected || document.querySelector('.map-modal.open')) return;
-    let fallbackTab = null;
-    const panel = target.closest?.('.mobile-tab-panel');
-    if (_usesMobileLayout() && panel && (panel.hidden || panel.inert)) {
-      const tabBar = document.getElementById('mobileTabBar');
-      fallbackTab = [...(tabBar?.querySelectorAll('.tab-btn') || [])]
-        .find(button => button.getAttribute('aria-controls') === panel.id) || null;
-      if (fallbackTab?.dataset.tab) _setMobileTabState(tabBar, fallbackTab.dataset.tab);
+    let fallbackTarget = null;
+    if (_usesMobileLayout()) {
+      if (target.closest?.('#photosPanel')) {
+        if (_mobileOpenSheet !== 'photos') _openMobileSheet('photos', { focus: false });
+        fallbackTarget = document.getElementById('mobilePhotosBtn');
+      } else if (target.closest?.('#customizePanel')) {
+        if (_mobileOpenSheet !== 'more') _openMobileSheet('more', { focus: false });
+        fallbackTarget = document.getElementById('mobileMoreBtn');
+      } else {
+        const toolSection = target.closest?.('.settings-section[data-mobile-tool]');
+        if (toolSection?.dataset.mobileTool) {
+          if (_mobileOpenSheet) _closeMobileSheet({ restoreFocus: false });
+          _setMobileTool(toolSection.dataset.mobileTool);
+          fallbackTarget = document.querySelector(`#mobileToolStrip .mobile-tool-btn[data-tool="${toolSection.dataset.mobileTool}"]`);
+        }
+      }
     }
     target.focus();
-    if (document.activeElement !== target && fallbackTab?.getClientRects().length) fallbackTab.focus();
+    if (document.activeElement !== target && fallbackTarget?.getClientRects().length) fallbackTarget.focus();
   };
   restore();
   if (document.activeElement !== target) requestAnimationFrame(restore);
@@ -648,7 +1023,10 @@ function setupLocationPrivacy() {
     if (event.target === modal) _cancelLocationConsent();
   });
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && modal?.classList.contains('open')) _cancelLocationConsent();
+    if (event.key === 'Escape' && modal?.classList.contains('open')) {
+      event.preventDefault();
+      _cancelLocationConsent();
+    }
   });
   document.addEventListener('instaframe:languagechange', updateLocationPrivacyStatus);
 
@@ -1188,7 +1566,18 @@ function _markSpatialCard(item) {
 const SPATIAL_WIGGLE_MS = 140;
 const SPATIAL_MAX_EYE_SHIFT = 0.06;
 const SPATIAL_MODES = ['heic', 'sbs', '2d'];
-const _spatialPreview = { on: false, itemId: null, key: '', eyes: null, timer: null, phase: 0, controller: null };
+const _spatialPreview = {
+  on: false,
+  itemId: null,
+  key: '',
+  eyes: null,
+  beforeKey: '',
+  beforeEyes: null,
+  beforeController: null,
+  timer: null,
+  phase: 0,
+  controller: null,
+};
 let _spatialHeicSupportPromise = null;
 let _spatialHeicSupported = null;
 
@@ -1255,7 +1644,7 @@ async function _loadStereoSources(item, signal) {
 }
 
 /** Render both framed eyes. Returns canvases plus where the photo was placed. */
-async function _renderStereoEyes(item, { maxPreviewPx = null, signal = null } = {}) {
+async function _renderStereoEyes(item, { maxPreviewPx = null, signal = null, settings = state.settings } = {}) {
   await _photoDecodeFile(item, signal);
   if (!_isSpatialItem(item)) throw new Error('Not a spatial photo');
   const sources = await _loadStereoSources(item, signal);
@@ -1263,13 +1652,13 @@ async function _renderStereoEyes(item, { maxPreviewPx = null, signal = null } = 
   try {
     const shift = _spatialEyeShift(item);
     let mapOverlayImg = null;
-    if (state.settings.showMapOverlay && state.settings.showLocation &&
+    if (settings.showMapOverlay && settings.showLocation &&
         item.exif && item.exif.latitude != null && item.exif.longitude != null) {
       mapOverlayImg = await _fetchMapOverlayImage(item.exif.latitude, item.exif.longitude, 13, signal);
     }
     const options = { maxPreviewPx, mapOverlayImg, signal };
-    left = await FrameEngine.renderFrameWhenReady(sources.left, item.exif, state.settings, { ...options, eyeShift: -shift });
-    const right = await FrameEngine.renderFrameWhenReady(sources.right, item.exif, state.settings, { ...options, eyeShift: shift });
+    left = await FrameEngine.renderFrameWhenReady(sources.left, item.exif, settings, { ...options, eyeShift: -shift });
+    const right = await FrameEngine.renderFrameWhenReady(sources.right, item.exif, settings, { ...options, eyeShift: shift });
     return {
       left,
       right,
@@ -1303,10 +1692,15 @@ function _stopSpatialWiggle({ release = false } = {}) {
   _spatialPreview.timer = null;
   _spatialPreview.controller?.abort();
   _spatialPreview.controller = null;
+  _spatialPreview.beforeController?.abort();
+  _spatialPreview.beforeController = null;
   if (release) {
     _releaseStereoEyes(_spatialPreview.eyes);
     _spatialPreview.eyes = null;
     _spatialPreview.key = '';
+    _releaseStereoEyes(_spatialPreview.beforeEyes);
+    _spatialPreview.beforeEyes = null;
+    _spatialPreview.beforeKey = '';
   }
 }
 
@@ -1321,11 +1715,13 @@ function _syncSpatialPreviewControl() {
   if (!available) _stopSpatialWiggle({ release: true });
 }
 
-function _drawSpatialWiggleFrame() {
+function _drawSpatialWiggleFrame({ advance = true } = {}) {
   const item = getSelectedPreviewItem();
-  const eyes = _spatialPreview.eyes;
+  const eyes = (_isCompareActive() && _spatialPreview.beforeEyes)
+    ? _spatialPreview.beforeEyes
+    : _spatialPreview.eyes;
   if (!_spatialPreview.on || !eyes || item?.id !== _spatialPreview.itemId || document.hidden) return;
-  _spatialPreview.phase ^= 1;
+  if (advance) _spatialPreview.phase ^= 1;
   const eye = _spatialPreview.phase ? eyes.right : eyes.left;
   const canvas = document.getElementById('livePreviewCanvas');
   const pane = document.getElementById('dropZone');
@@ -1344,6 +1740,38 @@ function _drawSpatialWiggleFrame() {
     }
   } catch {
     _stopSpatialWiggle();
+  }
+}
+
+async function _prewarmSpatialBeforeEyes(item) {
+  if (!_spatialPreview.on || !_isSpatialItem(item) || !_isFilmCompareAvailable()) return;
+  const beforeSettings = _beforeSettings();
+  const beforeKey = `${item.id}|${_previewSettingsHash(beforeSettings)}|${state.settings.spatialDepth}`;
+  if (_spatialPreview.beforeKey === beforeKey && _spatialPreview.beforeEyes) return;
+  _spatialPreview.beforeController?.abort();
+  const controller = new AbortController();
+  _spatialPreview.beforeController = controller;
+  let beforeEyes = null;
+  try {
+    beforeEyes = await _renderStereoEyes(item, {
+      maxPreviewPx: PREVIEW_LAYOUT_LONG_EDGE,
+      signal: controller.signal,
+      settings: beforeSettings,
+    });
+    if (controller.signal.aborted || getSelectedPreviewItem() !== item || !_spatialPreview.on) {
+      _releaseStereoEyes(beforeEyes);
+      return;
+    }
+    _releaseStereoEyes(_spatialPreview.beforeEyes);
+    _spatialPreview.beforeEyes = beforeEyes;
+    _spatialPreview.beforeKey = beforeKey;
+    beforeEyes = null;
+    if (_isCompareActive()) _drawSpatialWiggleFrame({ advance: false });
+  } catch (_) {
+    // Optional prewarm for 3D compare
+  } finally {
+    if (beforeEyes) _releaseStereoEyes(beforeEyes);
+    if (_spatialPreview.beforeController === controller) _spatialPreview.beforeController = null;
   }
 }
 
@@ -1375,6 +1803,15 @@ async function _refreshSpatialPreview() {
     _spatialPreview.key = key;
     _spatialPreview.itemId = item.id;
     if (_spatialPreview.controller === controller) _spatialPreview.controller = null;
+  }
+  if (_isFilmCompareAvailable()) {
+    void _prewarmSpatialBeforeEyes(item);
+  } else {
+    _spatialPreview.beforeController?.abort();
+    _spatialPreview.beforeController = null;
+    _releaseStereoEyes(_spatialPreview.beforeEyes);
+    _spatialPreview.beforeEyes = null;
+    _spatialPreview.beforeKey = '';
   }
   if (!_spatialPreview.timer) {
     _spatialPreview.timer = setInterval(_drawSpatialWiggleFrame, SPATIAL_WIGGLE_MS);
@@ -2346,6 +2783,7 @@ function _startVideoThumbnail(item, { reportFailure = true } = {}) {
       }
       item.thumbnailOverlayKey = overlayKey;
       _refreshVideoThumbnail(item);
+      _refreshMobileFilmstripThumb(item);
     } finally {
       if (!thumbnailCommitted && thumbnailCanvas) {
         thumbnailCanvas.width = 0;
@@ -2713,19 +3151,22 @@ async function clearAllItems(skipConfirm = false) {
 }
 
 function _getEmptyImportFocusTarget() {
-  const mobilePhotosTab = _usesMobileLayout()
-    && document.body.getAttribute('data-mobile-tab') === 'photos';
-  return mobilePhotosTab
+  const mobilePhotosOpen = _usesMobileLayout() && _mobileOpenSheet === 'photos';
+  return mobilePhotosOpen
     ? document.getElementById('mobileAddBtn')
     : document.getElementById('fileInput');
 }
 
 function _getLoadedMediaFocusTarget() {
-  const mobilePreviewTab = _usesMobileLayout()
-    && document.body.getAttribute('data-mobile-tab') === 'preview';
-  if (mobilePreviewTab) {
+  if (_usesMobileLayout()) {
+    if (_mobileOpenSheet === 'photos') {
+      return document.querySelector('.image-card.selected-preview .card-preview, .image-card .card-preview')
+        || document.getElementById('mobilePhotosCloseBtn');
+    }
     const hasVideo = document.getElementById('dropZone')?.classList.contains('has-video');
-    return document.getElementById(hasVideo ? 'videoPlayPauseBtn' : 'previewQualityBtn');
+    if (hasVideo) return document.getElementById('videoPlayPauseBtn');
+    return document.querySelector('#mobileToolStrip .mobile-tool-btn.active')
+      || document.getElementById('mobileDownloadBtn');
   }
   return document.querySelector('.image-card.selected-preview .card-preview, .image-card .card-preview');
 }
@@ -2798,8 +3239,7 @@ async function _loadPhotoForExport(item, signal) {
   const previewItem = state.items.find(entry => entry.id === state.selectedItemId) || state.items[0];
   const previewWasShowingItem = previewItem === item;
   if (previewWasShowingItem) {
-    clearTimeout(_livePreviewTimer);
-    _livePreviewTimer = null;
+    _cancelScheduledLivePreview();
     _previewRenderController?.abort();
     _previewRenderController = null;
     _renderSeq += 1;
@@ -3737,6 +4177,7 @@ function restoreSettings() {
     const preset = typeof FilmLook !== 'undefined' ? FilmLook.normalizePresetId(saved.filmPreset) : 'off';
     const el = document.getElementById('filmPresetSelect');
     if (el) el.value = preset;
+    _syncFilmPresetChips(preset);
     const strengthRow = document.getElementById('filmStrengthRow');
     if (strengthRow) strengthRow.classList.toggle('is-hidden', preset === 'off');
   }
@@ -3838,6 +4279,18 @@ function markDoneItemsPending() {
   markItemsPending();
 }
 
+function _syncFilmPresetChips(preset, { focus = false } = {}) {
+  const normalized = typeof FilmLook !== 'undefined' ? FilmLook.normalizePresetId(preset) : 'off';
+  const chips = document.querySelectorAll('#filmPresetChips .film-preset-chip');
+  chips.forEach(chip => {
+    const active = chip.dataset.preset === normalized;
+    chip.classList.toggle('active', active);
+    chip.setAttribute('aria-checked', String(active));
+    chip.tabIndex = active ? 0 : -1;
+    if (active && focus) chip.focus();
+  });
+}
+
 function _syncFrameBackgroundControls(mode) {
   const isFrameless = mode === 'none';
   document.getElementById('sidebarScroll').classList.toggle('frame-disabled', isFrameless);
@@ -3845,6 +4298,13 @@ function _syncFrameBackgroundControls(mode) {
   document.getElementById('blurOptionsRow').classList.toggle('is-hidden', mode !== 'blur');
   const isDark = mode === 'color' && FrameEngine.isColorDark(state.settings.frameColor);
   document.getElementById('livePreviewCanvas').classList.toggle('frame-dark', isDark);
+  const textToolBtn = document.getElementById('toolBtnText');
+  if (textToolBtn) {
+    textToolBtn.disabled = isFrameless;
+    if (isFrameless && _mobileActiveTool === 'text') {
+      _setMobileTool('frame');
+    }
+  }
 }
 
 let _watermarkLoad = null;
@@ -3923,6 +4383,7 @@ function applySettings(options = {}) {
   state.settings.filmPreset = typeof FilmLook !== 'undefined'
     ? FilmLook.normalizePresetId(filmPresetRaw)
     : 'off';
+  _syncFilmPresetChips(state.settings.filmPreset);
   const filmStrengthRaw = document.getElementById('filmStrengthRange')?.value ?? '100';
   state.settings.filmStrength = typeof FilmLook !== 'undefined'
     ? FilmLook.normalizeStrength(filmStrengthRaw)
@@ -4004,9 +4465,16 @@ function applySettings(options = {}) {
 
   if (recordHistory) _recordSettingsHistory(before);
 
+  if (options?.interactive) {
+    _syncCompareAvailability();
+    _syncSamplePrint();
+    scheduleLivePreview({ interactive: true });
+    return;
+  }
+
   saveSettings();
   updateUI();
-  scheduleLivePreview();
+  scheduleLivePreview({ immediate: !!options?.immediate });
 }
 
 function _syncDomWithStateSettings() {
@@ -4117,6 +4585,7 @@ function _syncDomWithStateSettings() {
   const filmStrength = typeof FilmLook !== 'undefined' ? FilmLook.normalizeStrength(s.filmStrength) : 100;
   const filmPresetEl = document.getElementById('filmPresetSelect');
   if (filmPresetEl) filmPresetEl.value = filmPreset;
+  _syncFilmPresetChips(filmPreset);
   setVal('filmStrengthRange', filmStrength);
   setText('filmStrengthVal', filmStrength + '%');
   const filmStrengthRow = document.getElementById('filmStrengthRow');
@@ -4232,14 +4701,17 @@ function toggleLiveExifPanel() {
 function setLiveExifPanelOpen(open) {
   const wrap = document.getElementById('previewExifWrap');
   if (!wrap) return;
-  wrap.classList.toggle('exif-open', open);
-  document.querySelector('.preview-exif-drawer-header')?.setAttribute('aria-expanded', String(open));
+  const dockedMobile = _usesMobileLayout()
+    && !!document.getElementById('mobileExifSection')?.contains(document.getElementById('previewExifDrawer'));
+  const effectiveOpen = dockedMobile ? true : open;
+  wrap.classList.toggle('exif-open', effectiveOpen);
+  document.querySelector('.preview-exif-drawer-header')?.setAttribute('aria-expanded', String(effectiveOpen));
   const content = document.getElementById('previewExifContent');
   if (content) {
-    content.inert = !open;
-    content.setAttribute('aria-hidden', String(!open));
+    content.inert = !effectiveOpen;
+    content.setAttribute('aria-hidden', String(!effectiveOpen));
   }
-  if (open) updateLiveExifPanel();
+  if (effectiveOpen) updateLiveExifPanel();
   _syncPreviewControlAvailability();
 }
 
@@ -4836,6 +5308,19 @@ function setupShareAppModal() {
 
 
 let _livePreviewTimer = null;
+let _livePreviewRafId = null;
+let _interactiveDragInFlight = false;
+let _interactiveDragDirty = false;
+let _activeSliderDrags = 0;
+const INTERACTIVE_PREVIEW_MAX_PX_MOBILE = 800;
+const INTERACTIVE_PREVIEW_MAX_PX_DESKTOP = 1280;
+
+function _getInteractivePreviewLongEdge(pane) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  const cssLongest = Math.max(pane?.clientWidth || 0, pane?.clientHeight || 0, 320);
+  const cap = _usesMobileLayout() ? INTERACTIVE_PREVIEW_MAX_PX_MOBILE : INTERACTIVE_PREVIEW_MAX_PX_DESKTOP;
+  return Math.min(PREVIEW_LAYOUT_LONG_EDGE, Math.max(480, Math.min(cap, Math.round(cssLongest * dpr))));
+}
 
 function _waitForPreviewResource(promise, signal) {
   if (signal.aborted) return Promise.reject(new DOMException('Preview cancelled', 'AbortError'));
@@ -4860,16 +5345,53 @@ function _waitForPreviewResource(promise, signal) {
   });
 }
 
-function scheduleLivePreview() {
+function _cancelScheduledLivePreview() {
+  clearTimeout(_livePreviewTimer);
+  _livePreviewTimer = null;
+  if (_livePreviewRafId !== null) {
+    cancelAnimationFrame(_livePreviewRafId);
+    _livePreviewRafId = null;
+  }
+  _interactiveDragDirty = false;
+}
+
+function scheduleLivePreview({ interactive = false, immediate = false } = {}) {
   if (_pageResourcesReleased) {
-    clearTimeout(_livePreviewTimer);
-    _livePreviewTimer = null;
+    _cancelScheduledLivePreview();
     _previewRenderController?.abort();
     _previewRenderController = null;
     _renderSeq += 1;
     return;
   }
-  clearTimeout(_livePreviewTimer);
+  if (interactive) {
+    clearTimeout(_livePreviewTimer);
+    _livePreviewTimer = null;
+    if (_interactiveDragInFlight) {
+      _interactiveDragDirty = true;
+      return;
+    }
+    if (_livePreviewRafId !== null) return;
+    _livePreviewRafId = requestAnimationFrame(() => {
+      _livePreviewRafId = null;
+      if (_pageResourcesReleased) return;
+      _interactiveDragInFlight = true;
+      _interactiveDragDirty = false;
+      const task = renderLivePreview({ interactive: true });
+      _activeLivePreviewPromise = task;
+      task
+        .catch(_handleLivePreviewRenderFailure)
+        .finally(() => {
+          if (_activeLivePreviewPromise === task) _activeLivePreviewPromise = null;
+          _interactiveDragInFlight = false;
+          if (_interactiveDragDirty && _activeSliderDrags > 0 && !_pageResourcesReleased) {
+            _interactiveDragDirty = false;
+            scheduleLivePreview({ interactive: true });
+          }
+        });
+    });
+    return;
+  }
+  _cancelScheduledLivePreview();
   if (_videoPreviewItemId !== null) _cancelVideoCanvasPreviewFrame();
   _previewRenderController?.abort();
   _previewRenderController = null;
@@ -4877,12 +5399,11 @@ function scheduleLivePreview() {
   // to begin. A removed item must not be able to finish during this window and
   // reinsert a large canvas into the preview cache.
   _renderSeq += 1;
-  // HTML preview updates are near-instant; canvas still needs debounce
-  _livePreviewTimer = setTimeout(() => {
+  const run = () => {
     _livePreviewTimer = null;
     const overlayKey = _videoThumbnailOverlayKey();
     state.items.filter(item => item.isVideo).forEach(item => _refreshVideoThumbnail(item, overlayKey));
-    const task = renderLivePreview();
+    const task = renderLivePreview({ interactive: false });
     _activeLivePreviewPromise = task;
     task
       .then(() => { if (_spatialPreview.on) return _refreshSpatialPreview(); })
@@ -4890,7 +5411,8 @@ function scheduleLivePreview() {
       .finally(() => {
         if (_activeLivePreviewPromise === task) _activeLivePreviewPromise = null;
       });
-  }, 80);
+  };
+  _livePreviewTimer = setTimeout(run, immediate ? 0 : 80);
 }
 
 // ─── Video Preview Bar ────────────────────────────────────────────────────────
@@ -5073,7 +5595,7 @@ function applyPreviewTransform() {
 }
 
 function _isHorizontalPreviewZoomControl() {
-  return window.matchMedia('(max-width: 1024px) and (max-height: 480px) and (orientation: landscape)').matches;
+  return window.matchMedia('(min-width: 1025px) and (max-height: 480px) and (orientation: landscape)').matches;
 }
 
 function _syncPreviewZoomControl() {
@@ -5161,6 +5683,7 @@ function resetPreviewView() {
 // ─── Item Selection for Preview ───────────────────────────────────────────────
 function selectItem(id, { switchMobileTab = true } = {}) {
   _flushLiveExifEdit();
+  _clearCompareHold();
   state.selectedItemId = id;
   for (const item of state.items) {
     if (item.id !== id && !item.exportController) item.videoReadController?.abort();
@@ -5177,15 +5700,12 @@ function selectItem(id, { switchMobileTab = true } = {}) {
     el.classList.add('selected-preview');
     el.querySelector('.card-preview')?.setAttribute('aria-pressed', 'true');
   }
-  // On mobile: auto-switch to preview tab so user can see the result
-  if (switchMobileTab && _usesMobileLayout()) {
-    document.body.setAttribute('data-mobile-tab', 'preview');
-    _setMobileTabState(document.getElementById('mobileTabBar'), 'preview');
-    // The Photos panel becomes inert immediately. Wait for the newly selected
-    // photo/video preview to expose the matching visible control before moving
-    // focus, rather than leaving focus on the now-hidden card.
+  // On mobile: close the Photos sheet when choosing a photo so the pinned preview stays unobstructed
+  if (switchMobileTab && _usesMobileLayout() && _mobileOpenSheet === 'photos') {
+    _closeMobileSheet({ restoreFocus: false });
     _queueLoadedMediaFocus();
   }
+  _syncMobileFilmstripSelection();
   updateLiveExifPanel();
   updateOutputEstimates();
   scheduleLivePreview();
@@ -5213,11 +5733,14 @@ function _resizeCanvasBackingStore(canvas, width, height) {
  * Stable hash of settings that affect composition. Preview quality is excluded:
  * it changes backing-store density only, never layout geometry.
  */
-function _previewSettingsHash() {
-  const s = state.settings;
+function _previewSettingsHash(settings = state.settings) {
+  const s = settings;
+  const filmActive = typeof FilmLook !== 'undefined' && FilmLook.isActive(s);
+  const filmPresetKey = filmActive ? FilmLook.normalizePresetId(s.filmPreset) : 'off';
+  const filmStrengthKey = filmActive ? FilmLook.normalizeStrength(s.filmStrength) : 0;
   return ['stable-layout-v2',
     s.frameColor, s.frameBackground, s.blurRadius, s.blurStyle, s.blurBrightness,
-    s.filmPreset, s.filmStrength,
+    filmPresetKey, filmStrengthKey,
     s.thicknessScale, s.imageOffsetY, s.fontFamily,
     s.shotOnFontScale, s.exifFontScale, s.lineGapScale, s.textOffsetY,
     ...TEXT_STYLE_SETTING_IDS.map(id => !!s[id]), s.textColorMode, s.textColor,
@@ -5235,6 +5758,7 @@ function _releaseDecodedImageSource(image, objectUrl = null) {
 
 /** Drop all cached data for one item (call on remove + EXIF edit). */
 function _invalidateItemCache(itemId) {
+  if (_compareCache.itemId === itemId) _clearCompareCache();
   _imgLoadEntries.get(itemId)?.controller.abort();
   _imgLoadEntries.delete(itemId);
   const transientImg = _transientPreviewImages.get(itemId);
@@ -5265,6 +5789,11 @@ function _releaseItemOutput(item) {
   item.thumbnailController?.abort();
   _cancelQueuedVideoThumbnail(item);
   item.thumbnailController = null;
+  if (item.canvas && _compareCache.afterCanvas === item.canvas) {
+    _compareCache.afterCanvas = null;
+    _compareCache.afterHash = '';
+    _compareCache.ownsAfterCanvas = false;
+  }
   if (item.canvas) { item.canvas.width = 0; item.canvas.height = 0; }
   item.canvas = null;
   item.videoBlob = null;
@@ -5383,10 +5912,36 @@ async function _decodePreviewImage(item, signal, retainUncached) {
   return img;
 }
 
+function _getPreviewStagePadding() {
+  return _usesMobileLayout() ? 16 : 40;
+}
+
+function _refitLivePreviewCanvas() {
+  const pane = document.getElementById('dropZone');
+  const canvas = document.getElementById('livePreviewCanvas');
+  if (!pane || !canvas || !pane.classList.contains('has-preview')) return;
+  if (canvas.style.display === 'none' || !canvas.width || !canvas.height) return;
+  const compW = Number(canvas.dataset.compositionWidth) || canvas.width;
+  const compH = Number(canvas.dataset.compositionHeight) || canvas.height;
+  if (!(compW > 0 && compH > 0)) return;
+  const pad = _getPreviewStagePadding();
+  const areaW = Math.max(pane.clientWidth - pad, 80);
+  const areaH = Math.max(pane.clientHeight - pad, 60);
+  const ratio = compH / compW;
+  let dispW = Math.min(areaW, Math.round(areaH / ratio));
+  let dispH = Math.round(dispW * ratio);
+  if (dispH > areaH) { dispH = areaH; dispW = Math.round(areaH / ratio); }
+  dispW = Math.max(dispW, 80);
+  dispH = Math.max(dispH, 60);
+  canvas.style.width = dispW + 'px';
+  canvas.style.height = dispH + 'px';
+}
+
 /** Draw a rendered frame canvas into the live-preview canvas, DPR-aware. */
-function _drawFrameToCanvas(canvas, pane, emptyEl, src) {
-  const areaW = Math.max(pane.clientWidth  - 40, 80);
-  const areaH = Math.max(pane.clientHeight - 40, 60);
+function _drawFrameToCanvas(canvas, pane, emptyEl, src, { interactive = false } = {}) {
+  const pad = _getPreviewStagePadding();
+  const areaW = Math.max(pane.clientWidth  - pad, 80);
+  const areaH = Math.max(pane.clientHeight - pad, 60);
   const ratio = src.height / src.width;
 
   let dispW = Math.min(areaW, Math.round(areaH / ratio));
@@ -5396,7 +5951,9 @@ function _drawFrameToCanvas(canvas, pane, emptyEl, src) {
   dispH = Math.max(dispH, 60);
 
   const backing = _getLivePreviewBackingScale(dispW, dispH);
-  const backingScale = backing.scale;
+  const backingScale = interactive
+    ? Math.min(backing.scale, Math.min(window.devicePixelRatio || 1, 1.5))
+    : backing.scale;
 
   _resizeCanvasBackingStore(
     canvas,
@@ -5411,6 +5968,8 @@ function _drawFrameToCanvas(canvas, pane, emptyEl, src) {
   canvas.dataset.compositionWidth = String(src.width);
   canvas.dataset.compositionHeight = String(src.height);
   canvas.dataset.previewSourceLimit = src.dataset.previewSourceLimit || '';
+  if (interactive) canvas.dataset.previewInteractive = 'true';
+  else delete canvas.dataset.previewInteractive;
 
   try {
     const ctx = canvas.getContext('2d');
@@ -5597,6 +6156,7 @@ function _setLivePreviewError(message = '') {
     _showLayoutIssues([]);
     error.hidden = false;
     error.textContent = message;
+    _syncCompareAvailability();
     const toast = document.getElementById('toast');
     if (toast?.textContent === message && toast.getAttribute('role') === 'alert') {
       toast.removeAttribute('role');
@@ -5606,6 +6166,7 @@ function _setLivePreviewError(message = '') {
   }
   error.hidden = true;
   error.textContent = '';
+  _syncCompareAvailability();
 }
 
 function _handleLivePreviewRenderFailure(error) {
@@ -5752,6 +6313,87 @@ function _armLiveVideoSourceHandlers(video, item) {
   return generation;
 }
 
+function _drawLiveVideoFrame(item, video, canvas, pane) {
+  const effectiveSettings = _isCompareActive() ? _beforeSettings(state.settings) : state.settings;
+  const layout = FrameEngine.computeVideoFrameLayout(
+    video.videoWidth, video.videoHeight, effectiveSettings, item.exif || {}
+  );
+
+  const pad = _getPreviewStagePadding();
+  const areaW = Math.max(pane.clientWidth  - pad, 80);
+  const areaH = Math.max(pane.clientHeight - pad, 60);
+  const ratio = layout.canvasH / layout.canvasW;
+
+  let dispW = Math.min(areaW, Math.round(areaH / ratio));
+  let dispH = Math.round(dispW * ratio);
+  if (dispH > areaH) { dispH = areaH; dispW = Math.round(areaH / ratio); }
+  dispW = Math.max(dispW, 80);
+  dispH = Math.max(dispH, 60);
+
+  const backingScale = _getLivePreviewBackingScale(dispW, dispH).scale;
+
+  const targetW = Math.round(dispW * backingScale);
+  const targetH = Math.round(dispH * backingScale);
+
+  canvas.dataset.compositionWidth = String(layout.canvasW);
+  canvas.dataset.compositionHeight = String(layout.canvasH);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    _resizeCanvasBackingStore(canvas, targetW, targetH);
+    canvas.style.width  = dispW + 'px';
+    canvas.style.height = dispH + 'px';
+  }
+
+  const firstShow = canvas.style.display === 'none' || canvas.style.display === '';
+  if (firstShow) canvas.style.opacity = '0';
+  canvas.style.display = 'block';
+  if (firstShow) { void canvas.offsetWidth; canvas.style.opacity = '1'; }
+
+  const ctx = canvas.getContext('2d');
+  const pausedKey = (video.paused || video.ended)
+    ? `${item.id}|${video.currentTime.toFixed(4)}|${targetW}x${targetH}|${_previewSettingsHash()}`
+    : '';
+  if (!_isCompareActive() && pausedKey &&
+      _compareCache.videoPausedKey === pausedKey &&
+      _compareCache.videoPausedAfterCanvas?.width === targetW &&
+      _compareCache.videoPausedAfterCanvas?.height === targetH) {
+    ctx.clearRect(0, 0, targetW, targetH);
+    ctx.drawImage(_compareCache.videoPausedAfterCanvas, 0, 0, targetW, targetH);
+  } else {
+    ctx.save();
+    ctx.scale(targetW / layout.canvasW, targetH / layout.canvasH);
+    FrameEngine.drawVideoFrameSync(ctx, video, item.exif || {}, effectiveSettings, layout);
+    ctx.restore();
+    if (!_isCompareActive() && pausedKey && _isFilmCompareAvailable()) {
+      const snap = _snapshotCanvas(canvas);
+      if (snap) {
+        if (_compareCache.videoPausedAfterCanvas) {
+          _compareCache.videoPausedAfterCanvas.width = 0;
+          _compareCache.videoPausedAfterCanvas.height = 0;
+        }
+        _compareCache.videoPausedAfterCanvas = snap;
+        _compareCache.videoPausedKey = pausedKey;
+      }
+    }
+  }
+  _showLayoutIssues(layout.layoutIssues);
+  _clearLiveVideoReadinessGuard(video);
+  applyPreviewTransform();
+}
+
+function _redrawLiveVideoFrameNow() {
+  const item = getSelectedPreviewItem();
+  const video = document.getElementById('livePreviewVideo');
+  const canvas = document.getElementById('livePreviewCanvas');
+  const pane = document.getElementById('dropZone');
+  if (!item?.isVideo || !video || !canvas || !pane) return;
+  if (!video.videoWidth || !video.videoHeight || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+  try {
+    _drawLiveVideoFrame(item, video, canvas, pane);
+  } catch (error) {
+    _failLiveVideoPreview(item.id, video._previewSourceGeneration, { error });
+  }
+}
+
 /**
  * Render decoded video frames (with EXIF text overlay) onto livePreviewCanvas.
  * Modern browsers schedule one draw per decoded frame; older browsers use a
@@ -5803,45 +6445,7 @@ function _startVideoCanvasPreview(item) {
       return;
     }
 
-    const layout = FrameEngine.computeVideoFrameLayout(
-      video.videoWidth, video.videoHeight, state.settings, item.exif || {}
-    );
-
-    const areaW = Math.max(pane.clientWidth  - 40, 80);
-    const areaH = Math.max(pane.clientHeight - 40, 60);
-    const ratio = layout.canvasH / layout.canvasW;
-
-    let dispW = Math.min(areaW, Math.round(areaH / ratio));
-    let dispH = Math.round(dispW * ratio);
-    if (dispH > areaH) { dispH = areaH; dispW = Math.round(areaH / ratio); }
-    dispW = Math.max(dispW, 80);
-    dispH = Math.max(dispH, 60);
-
-    const backingScale = _getLivePreviewBackingScale(dispW, dispH).scale;
-
-    const targetW = Math.round(dispW * backingScale);
-    const targetH = Math.round(dispH * backingScale);
-
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      _resizeCanvasBackingStore(canvas, targetW, targetH);
-      canvas.style.width  = dispW + 'px';
-      canvas.style.height = dispH + 'px';
-    }
-
-    const firstShow = canvas.style.display === 'none' || canvas.style.display === '';
-    if (firstShow) canvas.style.opacity = '0';
-    canvas.style.display = 'block';
-    if (firstShow) { void canvas.offsetWidth; canvas.style.opacity = '1'; }
-
-    const ctx = canvas.getContext('2d');
-    ctx.save();
-    ctx.scale(targetW / layout.canvasW, targetH / layout.canvasH);
-    FrameEngine.drawVideoFrameSync(ctx, video, item.exif || {}, state.settings, layout);
-    ctx.restore();
-    _showLayoutIssues(layout.layoutIssues);
-    _clearLiveVideoReadinessGuard(video);
-
-    applyPreviewTransform();
+    _drawLiveVideoFrame(item, video, canvas, pane);
     if (video.paused || video.ended || document.hidden) return;
     if (video._previewVideoFrameCallbacksUnavailable ||
         typeof video.requestVideoFrameCallback !== 'function') {
@@ -5866,7 +6470,7 @@ function _startVideoCanvasPreview(item) {
   draw();
 }
 
-async function renderLivePreview() {
+async function renderLivePreview({ interactive = false } = {}) {
   const pane    = document.getElementById('dropZone');
   const canvas  = document.getElementById('livePreviewCanvas');
   const emptyEl = document.getElementById('previewEmpty');
@@ -5875,6 +6479,8 @@ async function renderLivePreview() {
 
   // ── Empty state ────────────────────────────────────────────────────────────
   if (state.items.length === 0) {
+    _clearCompareHold();
+    _clearCompareCache();
     _disposeLiveVideoSource();
     _clearLivePreviewDetail();
     canvas.style.display = 'none';
@@ -5948,32 +6554,50 @@ async function renderLivePreview() {
   pane.classList.remove('has-video');
   _syncPreviewControlAvailability();
 
+  const hash   = `${item.id}|${_previewSettingsHash()}`;
+  const beforeHash = `${item.id}|${_previewSettingsHash(_beforeSettings())}`;
+
   if (!_isSpatialItem(item) && item.status === 'done' && item.canvas) {
-    _drawFrameToCanvas(canvas, pane, emptyEl, item.canvas);
+    _bindCompareAfter(item, hash, item.canvas, { retained: true });
+    const displaySrc = (_isCompareActive() &&
+        _compareCache.beforeHash === beforeHash &&
+        _compareCache.beforeCanvas?.width > 0)
+      ? _compareCache.beforeCanvas
+      : item.canvas;
+    _drawFrameToCanvas(canvas, pane, emptyEl, displaySrc);
     applyPreviewTransform();
-    _drawVisiblePreviewDetail(canvas, pane, item.canvas);
+    _drawVisiblePreviewDetail(canvas, pane, displaySrc);
+    if (_isFilmCompareAvailable()) void _prewarmCompareBefore(item, { afterCanvas: item.canvas });
     return;
   }
 
   // ── Canvas preview with caching ────────────────────────────────────────────
-  const hash   = `${item.id}|${_previewSettingsHash()}`;
   const cached = _frameCache.get(hash);
 
   // Cache hit: draw immediately and return
   if (cached) {
-    _drawFrameToCanvas(canvas, pane, emptyEl, cached);
+    _bindCompareAfter(item, hash, cached, { retained: true });
+    const displaySrc = (_isCompareActive() &&
+        _compareCache.beforeHash === beforeHash &&
+        _compareCache.beforeCanvas?.width > 0)
+      ? _compareCache.beforeCanvas
+      : cached;
+    _drawFrameToCanvas(canvas, pane, emptyEl, displaySrc);
     applyPreviewTransform();
-    _drawVisiblePreviewDetail(canvas, pane, cached);
+    _drawVisiblePreviewDetail(canvas, pane, displaySrc);
+    if (_isFilmCompareAvailable()) void _prewarmCompareBefore(item, { afterCanvas: cached });
     return;
   }
 
   // Cache miss: show any stale frame for this item as a placeholder while re-rendering
-  for (const [k, c] of _frameCache) {
-    if (k.startsWith(`${item.id}|`)) {
-      _drawFrameToCanvas(canvas, pane, emptyEl, c);
-      applyPreviewTransform();
-      _drawVisiblePreviewDetail(canvas, pane, c);
-      break;
+  if (!interactive) {
+    for (const [k, c] of _frameCache) {
+      if (k.startsWith(`${item.id}|`)) {
+        _drawFrameToCanvas(canvas, pane, emptyEl, c);
+        applyPreviewTransform();
+        _drawVisiblePreviewDetail(canvas, pane, c);
+        break;
+      }
     }
   }
 
@@ -5994,18 +6618,32 @@ async function renderLivePreview() {
     let mapOverlayImg = null;
     if (state.settings.showMapOverlay && state.settings.showLocation &&
         item.exif && item.exif.latitude != null && item.exif.longitude != null) {
-      mapOverlayImg = await _fetchMapOverlayImage(item.exif.latitude, item.exif.longitude, 13, signal);
+      if (interactive) {
+        const token = getMapboxToken();
+        const key = `${token ? 'mapbox' : 'osm'},${item.exif.latitude.toFixed(4)},${item.exif.longitude.toFixed(4)},13`;
+        mapOverlayImg = _mapImgCache.get(key) || null;
+      } else {
+        mapOverlayImg = await _fetchMapOverlayImage(item.exif.latitude, item.exif.longitude, 13, signal);
+      }
     }
 
+    const previewMaxPx = interactive ? _getInteractivePreviewLongEdge(pane) : PREVIEW_LAYOUT_LONG_EDGE;
     rendered = await FrameEngine.renderFrameWhenReady(
       previewImage, item.exif, state.settings,
-      { maxPreviewPx: PREVIEW_LAYOUT_LONG_EDGE, mapOverlayImg, signal });
+      { maxPreviewPx: previewMaxPx, mapOverlayImg, signal, filmCache: !interactive });
 
-    rendered.dataset.previewSourceLimit = String(PREVIEW_LAYOUT_LONG_EDGE);
+    rendered.dataset.previewSourceLimit = String(previewMaxPx);
 
     if (signal.aborted || seq !== _renderSeq) {
       rendered.width = 0;
       rendered.height = 0;
+      return;
+    }
+
+    if (interactive) {
+      _drawFrameToCanvas(canvas, pane, emptyEl, rendered, { interactive: true });
+      applyPreviewTransform();
+      _clearLivePreviewDetail();
       return;
     }
 
@@ -6019,17 +6657,51 @@ async function renderLivePreview() {
       const oldCanvas = _frameCache.get(oldest);
       if (oldCanvas) {
         cachedPixels -= oldCanvas.width * oldCanvas.height;
-        oldCanvas.width = 0;
-        oldCanvas.height = 0;
+        const preserveBefore = oldCanvas === _compareCache.beforeCanvas &&
+          oldCanvas.width * oldCanvas.height <= MAX_COMPARE_BEFORE_PIXELS;
+        const preserveAfter = oldCanvas === _compareCache.afterCanvas &&
+          oldCanvas.width * oldCanvas.height <= MAX_COMPARE_BEFORE_PIXELS;
+        if (preserveBefore) {
+          _compareCache.ownsBeforeCanvas = true;
+        } else if (preserveAfter) {
+          _compareCache.ownsAfterCanvas = true;
+        } else {
+          if (oldCanvas === _compareCache.beforeCanvas) {
+            _compareCache.beforeCanvas = null;
+            _compareCache.beforeHash = '';
+            _compareCache.ownsBeforeCanvas = false;
+          }
+          if (oldCanvas === _compareCache.afterCanvas) {
+            _compareCache.afterCanvas = null;
+            _compareCache.afterHash = '';
+            _compareCache.ownsAfterCanvas = false;
+          }
+          oldCanvas.width = 0;
+          oldCanvas.height = 0;
+        }
       }
       _frameCache.delete(oldest);
+    }
+    if (renderedPixels <= MAX_FRAME_CACHE_PIXELS) {
+      _frameCache.set(hash, rendered);
+      retainRendered = true;
     }
     _drawFrameToCanvas(canvas, pane, emptyEl, rendered);
     applyPreviewTransform();
     _drawVisiblePreviewDetail(canvas, pane, rendered);
-    if (renderedPixels <= MAX_FRAME_CACHE_PIXELS) {
-      _frameCache.set(hash, rendered);
-      retainRendered = true;
+    if (_isFilmCompareAvailable()) {
+      _bindCompareAfter(item, hash, rendered, { retained: retainRendered });
+      if (_isCompareActive() &&
+          _compareCache.beforeHash === beforeHash &&
+          _compareCache.beforeCanvas?.width > 0) {
+        _drawCanvasSwapFast(canvas, pane, emptyEl, _compareCache.beforeCanvas);
+      } else if (releasePreviewImage) {
+        await _prewarmCompareBefore(item, { previewImage, mapOverlayImg, afterCanvas: rendered });
+      } else {
+        void _prewarmCompareBefore(item, { previewImage, mapOverlayImg, afterCanvas: rendered });
+      }
+    } else {
+      _clearCompareCache();
     }
   } catch (error) {
     if (error?.name === 'AbortError' || signal.aborted || seq !== _renderSeq) return;
@@ -6118,6 +6790,9 @@ function _compactCardPhotoThumbnail(card, thumbnail) {
     thumbnail.style.display = 'none';
     _releaseCardThumbnailUrl(card);
     thumbnail.removeAttribute('src');
+    const itemId = Number(card.id.replace(/^item-/, ''));
+    const matched = state.items.find(candidate => candidate.id === itemId);
+    if (matched) _refreshMobileFilmstripThumb(matched);
   } catch (_) {
     _discardCardPhotoThumbnail(card, thumbnail, canvas);
   }
@@ -6319,6 +6994,7 @@ function renderItem(item) {
 
   grid.appendChild(card);
   if (!item.isVideo) _startPhotoThumbnail(item);
+  _syncMobileFilmstrip();
 }
 
 function updateItemStatus(item) {
@@ -6363,6 +7039,7 @@ function updateItemStatus(item) {
           : `status${capitalize(item.status)}`;
     text.textContent = t(statusKey);
   }
+  _refreshMobileFilmstripThumb(item);
 }
 
 function _canExportItem(item) {
@@ -6439,6 +7116,7 @@ function updateItemPreview(item) {
     // Download stays actionable when this browser can generate the item.
     if (dlBtn) dlBtn.disabled = item.status === 'processing' || !_canExportItem(item);
   }
+  _refreshMobileFilmstripThumb(item);
 }
 
 function updateImageCounter() {
@@ -6447,6 +7125,14 @@ function updateImageCounter() {
   const status = document.getElementById('imageCounterStatus');
   if (visual) visual.textContent = count ? String(count) : '';
   if (status) status.textContent = count ? tf('imageCount', { count }) : '';
+  const mobileCount = document.getElementById('mobilePhotosCount');
+  if (mobileCount) mobileCount.textContent = String(count);
+  const mobilePhotosBtn = document.getElementById('mobilePhotosBtn');
+  if (mobilePhotosBtn) {
+    const label = tf('mobilePhotosCountLabel', { count });
+    mobilePhotosBtn.setAttribute('aria-label', label);
+    mobilePhotosBtn.title = label;
+  }
 }
 
 // The empty-state sample print mirrors the main frame settings, so the look
@@ -6633,8 +7319,17 @@ function _showLayoutIssues(issues = []) {
 
 // One item downloads as its own file; several are packed into a ZIP.
 function _syncDownloadAllLabel() {
+  const isBatch = state.items.length > 1;
+  const fullText = isBatch ? t('downloadAllZip') : t('downloadSingle');
   const label = document.getElementById('downloadAllLabel');
-  if (label) label.textContent = state.items.length > 1 ? t('downloadAllZip') : t('downloadSingle');
+  if (label) label.textContent = fullText;
+  const mobileLabel = document.getElementById('mobileDownloadLabel');
+  if (mobileLabel) mobileLabel.textContent = isBatch ? t('mobileSaveZip') : t('mobileSaveSingle');
+  const mobileBtn = document.getElementById('mobileDownloadBtn');
+  if (mobileBtn) {
+    mobileBtn.setAttribute('aria-label', fullText);
+    mobileBtn.title = fullText;
+  }
 }
 
 function updateUI() {
@@ -6643,6 +7338,7 @@ function updateUI() {
   if (hasItems) _setFontPickerPreviewing(true);
   _syncSpatialExportControls();
   _syncSpatialPreviewControl();
+  _syncCompareAvailability();
   const hasPendingImports = _reservedImportItems > 0;
   const hasWorkspaceItems = hasItems || hasPendingImports;
   const hasExportableItems = _hasExportableItems();
@@ -6655,15 +7351,25 @@ function updateUI() {
   }
   const exifWrap = document.getElementById('previewExifWrap');
   if (exifWrap) {
-    exifWrap.inert = !hasItems;
-    exifWrap.setAttribute('aria-hidden', String(!hasItems));
+    const exifAvailable = hasItems && !_usesMobileLayout();
+    exifWrap.inert = !exifAvailable;
+    exifWrap.setAttribute('aria-hidden', String(!exifAvailable));
   }
 
   const dlBtn   = document.getElementById('downloadAllBtn');
   const clrBtn  = document.getElementById('clearAllBtn');
+  const mobileDlBtn = document.getElementById('mobileDownloadBtn');
+  const mobileClrBtn = document.getElementById('mobileMoreClearBtn');
 
-  if (dlBtn)   dlBtn.disabled   = _globalExportBusy || hasPendingImports || !hasExportableItems;
-  if (clrBtn)  clrBtn.disabled  = _globalExportBusy || !hasWorkspaceItems;
+  const downloadDisabled = _globalExportBusy || hasPendingImports || !hasExportableItems;
+  const clearDisabled = _globalExportBusy || !hasWorkspaceItems;
+  if (dlBtn)   dlBtn.disabled   = downloadDisabled;
+  if (clrBtn)  clrBtn.disabled  = clearDisabled;
+  if (mobileDlBtn) mobileDlBtn.disabled = downloadDisabled;
+  if (mobileClrBtn) {
+    mobileClrBtn.hidden = !hasWorkspaceItems;
+    mobileClrBtn.disabled = clearDisabled;
+  }
   updateImageCounter();
   _syncDownloadAllLabel();
   updateOutputEstimates();
@@ -6679,9 +7385,13 @@ function updateUI() {
     resizeHandle.tabIndex = hasItems && !_usesMobileLayout() ? 0 : -1;
   }
 
-  // Update mobile tap-to-import overlay
-  if (typeof _updateMobileEmptyOverlay === 'function') {
-    _updateMobileEmptyOverlay();
+  if (!hasWorkspaceItems && _mobileOpenSheet === 'photos') {
+    _closeMobileSheet({ restoreFocus: false });
+  }
+  _syncMobileVideoExportVisibility();
+  _syncMobileFilmstrip();
+  if (typeof _syncMobileEditorState === 'function') {
+    _syncMobileEditorState();
   }
 
   // If no items, reset the drop zone to its empty/clickable state
@@ -6723,9 +7433,15 @@ function setGlobalBusy(busy) {
     if (activeElement && activeElement !== document.body) _exportProgressPreviousFocus = activeElement;
   }
   const hasExportableItems = _hasExportableItems();
-  document.getElementById('downloadAllBtn').disabled = busy || _reservedImportItems > 0 || !hasExportableItems;
+  const downloadDisabled = busy || _reservedImportItems > 0 || !hasExportableItems;
+  const clearDisabled = busy || state.items.length === 0;
+  document.getElementById('downloadAllBtn').disabled = downloadDisabled;
+  const mobileDlBtn = document.getElementById('mobileDownloadBtn');
+  if (mobileDlBtn) mobileDlBtn.disabled = downloadDisabled;
   const clrBtn = document.getElementById('clearAllBtn');
-  if (clrBtn) clrBtn.disabled = busy || state.items.length === 0;
+  if (clrBtn) clrBtn.disabled = clearDisabled;
+  const mobileClrBtn = document.getElementById('mobileMoreClearBtn');
+  if (mobileClrBtn) mobileClrBtn.disabled = clearDisabled;
   state.items.forEach(item => {
     const itemDownload = document.getElementById(`dl-btn-${item.id}`);
     if (itemDownload) itemDownload.disabled = busy || item.status === 'processing' || !_canExportItem(item);
@@ -6749,29 +7465,46 @@ function showProgress(label, pct) {
   const cancelBtn = document.getElementById('cancelExportBtn');
   if (cancelBtn) cancelBtn.style.display = '';
   const p = Math.max(0, Math.min(1, pct));
-  fill.style.width   = Math.round(p * 100) + '%';
+  const pctText = Math.round(p * 100) + '%';
+  fill.style.width = pctText;
   const meter = document.getElementById('exportProgressMeter');
   meter?.setAttribute('aria-valuenow', String(Math.round(p * 100)));
-  meter?.setAttribute('aria-valuetext', `${Math.round(p * 100)}% — ${label}`);
-  lbl.textContent    = label;
-  if (pctEl) pctEl.textContent = Math.round(p * 100) + '%';
+  meter?.setAttribute('aria-valuetext', `${pctText} — ${label}`);
+  lbl.textContent = label;
+  if (pctEl) pctEl.textContent = pctText;
+  const mobileBanner = document.getElementById('mobileExportBanner');
+  const mobileLabel = document.getElementById('mobileExportBannerLabel');
+  const mobilePct = document.getElementById('mobileExportBannerPct');
+  const mobileCancelBtn = document.getElementById('mobileCancelExportBtn');
+  const showMobileBanner = _usesMobileLayout() && _mobileOpenSheet !== 'photos';
+  if (mobileBanner) mobileBanner.hidden = !showMobileBanner;
+  if (mobileLabel) mobileLabel.textContent = label;
+  if (mobilePct) mobilePct.textContent = pctText;
   const decile = Math.floor(p * 10);
   if (decile !== _lastProgressAnnouncement) {
     _lastProgressAnnouncement = decile;
     const status = document.getElementById('exportProgressStatus');
-    if (status) status.textContent = `${Math.round(p * 100)}% — ${label}`;
+    if (status) status.textContent = `${pctText} — ${label}`;
   }
-  if (wasHidden) cancelBtn?.focus();
+  if (wasHidden) {
+    if (showMobileBanner && mobileCancelBtn) mobileCancelBtn.focus();
+    else cancelBtn?.focus();
+  }
 }
 
 function hideProgress() {
   const wrap = document.getElementById('exportProgress');
   const cancelBtn = document.getElementById('cancelExportBtn');
+  const mobileBanner = document.getElementById('mobileExportBanner');
+  const mobileCancelBtn = document.getElementById('mobileCancelExportBtn');
   const activeElement = document.activeElement;
   const shouldRestoreFocus = activeElement === document.body
     || activeElement === cancelBtn
-    || wrap?.contains(activeElement);
+    || activeElement === mobileCancelBtn
+    || wrap?.contains(activeElement)
+    || mobileBanner?.contains(activeElement);
   setVisible(wrap, false);
+  if (mobileBanner) mobileBanner.hidden = true;
   document.getElementById('imageSection')?.setAttribute('aria-busy', 'false');
   if (cancelBtn) cancelBtn.style.display = 'none';
   const previousFocus = _exportProgressPreviousFocus;
@@ -7039,6 +7772,7 @@ function setupDropZone() {
     if (!zone.classList.contains('has-preview')) return;
     // Skip if the click landed on an interactive overlay element
     if (e.target.closest('button, input, select, a, label, .preview-exif-wrap, .preview-zoom-bar, .preview-quality-wrap, .preview-history-wrap, .preview-reset-view-btn')) return;
+    if (_isTypingTarget(document.activeElement)) document.activeElement.blur();
     _panDragging = true;
     _previewGestureActive = true;
     _panStart    = { x: e.clientX, y: e.clientY };
@@ -7063,13 +7797,28 @@ function setupDropZone() {
     scheduleLivePreview();
   });
 
-  // Touch: single-finger pan + two-finger pinch-to-zoom (whole preview area)
+  // Suppress browser callout, context menu, and drag ghost on active preview media
+  zone.addEventListener('contextmenu', e => {
+    if (!zone.classList.contains('has-preview')) return;
+    if (e.target.closest('input, textarea, [contenteditable="true"], [contenteditable=""]')) return;
+    e.preventDefault();
+  });
+  zone.addEventListener('dragstart', e => {
+    if (!zone.classList.contains('has-preview')) return;
+    if (e.target.closest('input, textarea, [contenteditable="true"], [contenteditable=""]')) return;
+    e.preventDefault();
+  });
+
+  // Touch: single-finger pan + press-and-hold compare + two-finger pinch-to-zoom (whole preview area)
   let _pinching  = false;
   let _pinchDist = 0;
   let _pinchZoom = 1.0;
   let _pinchPan = { x: 0, y: 0 };
   let _pinchMidpoint = { x: 0, y: 0 };
   let _pinchCenter = { x: 0, y: 0 };
+  let _touchPendingPan = false;
+  let _touchComparing = false;
+  let _touchHoldStart = { x: 0, y: 0 };
 
   function _touchDist(t) {
     return Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
@@ -7085,10 +7834,16 @@ function setupDropZone() {
   zone.addEventListener('touchstart', e => {
     if (!zone.classList.contains('has-preview')) return;
     // Skip if touch started on an interactive overlay element
-    if (e.target.closest('button, input, select, a, label, .preview-exif-wrap, .preview-zoom-bar, .preview-quality-wrap, .preview-history-wrap, .preview-reset-view-btn')) return;
-    if (e.touches.length === 2) {
-      // Two fingers → start pinch; cancel any ongoing pan
+    if (e.target.closest('button, input, select, a, label, .preview-exif-wrap, .preview-zoom-bar, .preview-quality-wrap, .preview-history-wrap, .preview-reset-view-btn, .preview-video-bar')) return;
+    if (e.touches.length >= 2) {
+      // Two fingers → start pinch; cancel any ongoing pan or compare hold
+      _cancelCompareTouchHoldTimer();
+      if (_touchComparing) {
+        _touchComparing = false;
+        _setCompareActive(false, 'touch');
+      }
       _panDragging = false;
+      _touchPendingPan = false;
       _pinching    = true;
       _previewGestureActive = true;
       _pinchDist   = _touchDist(e.touches);
@@ -7098,11 +7853,24 @@ function setupDropZone() {
       _pinchCenter = _getPreviewTransformCenter() || _pinchMidpoint;
       e.preventDefault();
     } else if (e.touches.length === 1 && !_pinching) {
-      // One finger → pan
-      _panDragging = true;
-      _previewGestureActive = true;
-      _panStart    = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+      // One finger → wait past small threshold to distinguish press-and-hold compare from pan
+      const touch = e.touches[0];
+      _touchHoldStart = { x: touch.clientX, y: touch.clientY };
+      _panStart    = { x: touch.clientX, y: touch.clientY };
       _panOrigin   = { x: previewPan.x, y: previewPan.y };
+      _panDragging = false;
+      _touchPendingPan = true;
+      _touchComparing = false;
+      _cancelCompareTouchHoldTimer();
+      if (_isFilmCompareAvailable()) {
+        _compareTouchHoldTimer = setTimeout(() => {
+          _compareTouchHoldTimer = null;
+          if (!_touchPendingPan || _pinching || _panDragging) return;
+          _touchPendingPan = false;
+          _touchComparing = true;
+          _setCompareActive(true, 'touch');
+        }, COMPARE_HOLD_MS);
+      }
       e.preventDefault();
     }
   }, { passive: false });
@@ -7128,39 +7896,78 @@ function setupDropZone() {
       );
       setPreviewZoom(nextZoom);
       e.preventDefault();
-    } else if (e.touches.length === 1 && _panDragging) {
-      previewPan.x = _panOrigin.x + (e.touches[0].clientX - _panStart.x);
-      previewPan.y = _panOrigin.y + (e.touches[0].clientY - _panStart.y);
+    } else if (e.touches.length === 1 && (_touchPendingPan || _panDragging)) {
+      const touch = e.touches[0];
+      if (_touchPendingPan) {
+        const moveDist = Math.hypot(touch.clientX - _touchHoldStart.x, touch.clientY - _touchHoldStart.y);
+        if (moveDist < COMPARE_MOVE_THRESHOLD_PX) {
+          e.preventDefault();
+          return;
+        }
+        _cancelCompareTouchHoldTimer();
+        _touchPendingPan = false;
+        _panDragging = true;
+        _previewGestureActive = true;
+        _panStart  = { x: touch.clientX, y: touch.clientY };
+        _panOrigin = { x: previewPan.x, y: previewPan.y };
+      }
+      previewPan.x = _panOrigin.x + (touch.clientX - _panStart.x);
+      previewPan.y = _panOrigin.y + (touch.clientY - _panStart.y);
       applyPreviewTransform();
       updatePreviewViewModifiedState();
+      e.preventDefault();
+    } else if (e.touches.length === 1 && _touchComparing) {
+      const touch = e.touches[0];
+      const moveDist = Math.hypot(touch.clientX - _touchHoldStart.x, touch.clientY - _touchHoldStart.y);
+      if (moveDist > COMPARE_MOVE_THRESHOLD_PX * 2.5) {
+        _touchComparing = false;
+        _setCompareActive(false, 'touch');
+      }
       e.preventDefault();
     }
   }, { passive: false });
 
   zone.addEventListener('touchend', e => {
     if (e.touches.length === 0) {
-      if (_pinching || _panDragging) scheduleLivePreview();
+      _cancelCompareTouchHoldTimer();
+      if (_touchComparing) {
+        _touchComparing = false;
+        _setCompareActive(false, 'touch');
+      }
+      const shouldRefresh = _pinching || _panDragging;
       _panDragging = false;
+      _touchPendingPan = false;
       _pinching    = false;
       _previewGestureActive = false;
+      if (shouldRefresh) scheduleLivePreview();
     } else if (e.touches.length === 1 && _pinching) {
       // Lifted one finger mid-pinch → switch to pan
       _pinching  = false;
       _panDragging = true;
+      _touchPendingPan = false;
       _panStart  = { x: e.touches[0].clientX, y: e.touches[0].clientY };
       _panOrigin = { x: previewPan.x, y: previewPan.y };
     }
   });
 
   zone.addEventListener('touchcancel', () => {
+    _cancelCompareTouchHoldTimer();
+    if (_touchComparing) {
+      _touchComparing = false;
+      _setCompareActive(false, 'touch');
+    }
     const shouldRefresh = _pinching || _panDragging;
     _panDragging = false;
+    _touchPendingPan = false;
     _pinching = false;
     _previewGestureActive = false;
     if (shouldRefresh) scheduleLivePreview();
   });
 
   window.addEventListener('blur', () => {
+    _cancelCompareTouchHoldTimer();
+    _touchComparing = false;
+    _touchPendingPan = false;
     const shouldRefresh = _pinching || _panDragging || _previewGestureActive;
     _panDragging = false;
     _pinching = false;
@@ -7226,13 +8033,15 @@ function _isDevHost() {
 }
 
 function setupSettingsListeners() {
-  const bindRangeControl = (id, valId, fmt, onValueChange, expectedUnit = '') => {
+  const bindRangeControl = (id, valId, fmt, onValueChange, expectedUnit = '', onCommit = null) => {
     const el    = document.getElementById(id);
     const valEl = document.getElementById(valId);
     if (!el) return;
 
     let pointerGesture = false;
     let keyboardGesture = false;
+    let dragCounted = false;
+    let changedDuringPointer = false;
     let gestureBefore = null;
     const beginGesture = () => {
       if (!gestureBefore) gestureBefore = _createSettingsSnapshot();
@@ -7245,16 +8054,29 @@ function setupSettingsListeners() {
 
     el.addEventListener('pointerdown', () => {
       pointerGesture = true;
+      changedDuringPointer = false;
+      if (!dragCounted) {
+        dragCounted = true;
+        _activeSliderDrags += 1;
+      }
       beginGesture();
     });
     const finishPointerGesture = () => {
       if (!pointerGesture) return;
       pointerGesture = false;
+      if (dragCounted) {
+        dragCounted = false;
+        _activeSliderDrags = Math.max(0, _activeSliderDrags - 1);
+      }
+      const hadChanges = changedDuringPointer;
+      changedDuringPointer = false;
       commitGesture();
+      if (hadChanges && onCommit) onCommit();
     };
     el.addEventListener('pointerup', finishPointerGesture);
     el.addEventListener('pointercancel', finishPointerGesture);
     el.addEventListener('lostpointercapture', finishPointerGesture);
+    el.addEventListener('change', finishPointerGesture);
     const rangeKeys = new Set([
       'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
       'Home', 'End', 'PageUp', 'PageDown',
@@ -7270,7 +8092,7 @@ function setupSettingsListeners() {
       commitGesture();
     });
     el.addEventListener('blur', () => {
-      pointerGesture = false;
+      finishPointerGesture();
       keyboardGesture = false;
       commitGesture();
     });
@@ -7279,7 +8101,8 @@ function setupSettingsListeners() {
       if (valEl) valEl.textContent = fmt(el.value);
       const grouped = pointerGesture || keyboardGesture;
       if (grouped) beginGesture();
-      onValueChange(el.value, { recordHistory: !grouped });
+      if (pointerGesture) changedDuringPointer = true;
+      onValueChange(el.value, { recordHistory: !grouped, interactive: pointerGesture });
     });
 
     // Double click slider track/thumb to reset to its default value.
@@ -7351,6 +8174,12 @@ function setupSettingsListeners() {
     });
   };
 
+  const commitVisualRange = () => {
+    saveSettings();
+    updateUI();
+    scheduleLivePreview({ immediate: true });
+  };
+
   [
     ['thicknessRange',          'thicknessRangeVal',          v => parseFloat(v).toFixed(1) + '×', '×'],
     ['imageOffsetRange',        'imageOffsetRangeVal',        v => parseFloat(v).toFixed(0) + '%', '%'],
@@ -7362,7 +8191,9 @@ function setupSettingsListeners() {
     ['mapOverlayOpacityRange',  'mapOverlayOpacityVal',       v => v + '%',                         '%'],
     ['watermarkSize',            'watermarkSizeVal',           v => v + '%',                         '%'],
     ['watermarkOpacity',         'watermarkOpacityVal',        v => v + '%',                         '%'],
-  ].forEach(([id, valId, fmt, unit]) => bindRangeControl(id, valId, fmt, (_value, options) => applySettings(options), unit));
+  ].forEach(([id, valId, fmt, unit]) => bindRangeControl(
+    id, valId, fmt, (_value, options) => applySettings(options), unit, commitVisualRange
+  ));
 
   // Frame color radios (standard swatches)
   document.querySelectorAll('input[name="frameColor"]').forEach(radio => {
@@ -7451,15 +8282,42 @@ function setupSettingsListeners() {
   [
     ['blurRadiusRange',     'blurRadiusVal',     v => v + 'px', 'px'],
     ['blurBrightnessRange', 'blurBrightnessVal', v => v + '%',  '%'],
-  ].forEach(([id, valId, fmt, unit]) => bindRangeControl(id, valId, fmt, (_value, options) => applySettings(options), unit));
+  ].forEach(([id, valId, fmt, unit]) => bindRangeControl(
+    id, valId, fmt, (_value, options) => applySettings(options), unit, commitVisualRange
+  ));
 
   const blurStyleEl = document.getElementById('blurStyleSelect');
   if (blurStyleEl) blurStyleEl.addEventListener('change', applySettings);
 
-  // Film preset selector and strength slider
+  // Film preset selector, mobile chips, and strength slider
   const filmPresetEl = document.getElementById('filmPresetSelect');
   if (filmPresetEl) filmPresetEl.addEventListener('change', applySettings);
-  bindRangeControl('filmStrengthRange', 'filmStrengthVal', v => v + '%', (_value, options) => applySettings(options), '%');
+  const filmChips = [...document.querySelectorAll('#filmPresetChips .film-preset-chip')];
+  const selectFilmChip = (chip, { focus = false } = {}) => {
+    const preset = chip?.dataset.preset || 'off';
+    if (filmPresetEl) filmPresetEl.value = preset;
+    _syncFilmPresetChips(preset, { focus });
+    applySettings();
+  };
+  filmChips.forEach((chip, index) => {
+    chip.addEventListener('click', () => selectFilmChip(chip));
+    chip.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      let nextIndex = index;
+      if (event.key === 'Home') nextIndex = 0;
+      else if (event.key === 'End') nextIndex = filmChips.length - 1;
+      else {
+        const direction = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : -1;
+        nextIndex = (index + direction + filmChips.length) % filmChips.length;
+      }
+      selectFilmChip(filmChips[nextIndex], { focus: true });
+    });
+  });
+  bindRangeControl(
+    'filmStrengthRange', 'filmStrengthVal', v => v + '%',
+    (_value, options) => applySettings(options), '%', commitVisualRange
+  );
 
   // Location icon picker
   const iconButtons = [...document.querySelectorAll('.icon-pick-btn')];
@@ -7597,20 +8455,74 @@ function setupSettingsListeners() {
 function setupHistoryControls() {
   document.getElementById('undoEditBtn')?.addEventListener('click', undoSettings);
   document.getElementById('redoEditBtn')?.addEventListener('click', redoSettings);
+  document.getElementById('mobileUndoBtn')?.addEventListener('click', undoSettings);
+  document.getElementById('mobileRedoBtn')?.addEventListener('click', redoSettings);
   updateHistoryButtons();
 }
 
 function _isTypingTarget(target) {
   if (!target) return false;
-  if (target.isContentEditable) return true;
+  if (target.isContentEditable || target.closest?.('[contenteditable="true"], [contenteditable=""]')) return true;
   const tag = target.tagName;
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
 function _isInteractiveShortcutTarget(target) {
   return !!target?.closest?.(
-    'button, a, [role="button"], [role="radio"], [role="tab"], [role="menuitem"], [role="slider"], [role="separator"]'
+    'button, a, summary, [role="button"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="combobox"], [role="listbox"], [role="option"], [role="slider"], [role="separator"]'
   );
+}
+
+function setupCompareControls() {
+  const btn = document.getElementById('previewCompareBtn');
+  if (btn) {
+    let activePointerId = null;
+    const endPointer = event => {
+      if (activePointerId !== null && event?.pointerId != null && event.pointerId !== activePointerId) return;
+      if (activePointerId !== null && btn.hasPointerCapture?.(activePointerId)) {
+        try { btn.releasePointerCapture(activePointerId); } catch (_) {}
+      }
+      activePointerId = null;
+      _setCompareActive(false, 'button');
+    };
+    btn.addEventListener('pointerdown', event => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      if (!_isFilmCompareAvailable()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      activePointerId = event.pointerId;
+      try { btn.setPointerCapture?.(event.pointerId); } catch (_) {}
+      _setCompareActive(true, 'button');
+    });
+    btn.addEventListener('pointerup', endPointer);
+    btn.addEventListener('pointercancel', endPointer);
+    btn.addEventListener('lostpointercapture', endPointer);
+    btn.addEventListener('contextmenu', event => event.preventDefault());
+    btn.addEventListener('keydown', event => {
+      if (event.key !== ' ' && event.code !== 'Space' && event.key !== 'Enter') return;
+      if (!_isFilmCompareAvailable()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      _setCompareActive(true, 'button-key');
+    });
+    btn.addEventListener('keyup', event => {
+      if (event.key !== ' ' && event.code !== 'Space' && event.key !== 'Enter') return;
+      event.preventDefault();
+      event.stopPropagation();
+      _setCompareActive(false, 'button-key');
+    });
+    btn.addEventListener('blur', () => {
+      activePointerId = null;
+      _setCompareActive(false, 'button');
+      _setCompareActive(false, 'button-key');
+    });
+  }
+
+  window.addEventListener('blur', _clearCompareHold);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) _clearCompareHold();
+  });
 }
 
 function setupKeyboardShortcuts() {
@@ -7647,11 +8559,18 @@ function setupKeyboardShortcuts() {
         e.preventDefault();
         removeItem(state.selectedItemId);
       }
+      return;
     }
-    // Space: toggle video play/pause when a video is in preview
-    if (key === ' ') {
+    // Space: hold for before/after compare when film preset is active;
+    // otherwise toggle video play/pause when a video is in preview.
+    if ((key === ' ' || e.code === 'Space') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (_isFilmCompareAvailable()) {
+        e.preventDefault();
+        if (!e.repeat) _setCompareActive(true, 'space');
+        return;
+      }
       const item = getSelectedPreviewItem();
-      if (item && item.isVideo) {
+      if (item && item.isVideo && !e.repeat) {
         e.preventDefault();
         const video = document.getElementById('livePreviewVideo');
         if (video) {
@@ -7663,6 +8582,13 @@ function setupKeyboardShortcuts() {
           }
         }
       }
+    }
+  });
+
+  window.addEventListener('keyup', e => {
+    if ((e.key === ' ' || e.code === 'Space') && _compareHoldSources.has('space')) {
+      e.preventDefault();
+      _setCompareActive(false, 'space');
     }
   });
 }
@@ -7779,6 +8705,12 @@ function setupPreviewQuality() {
       closePopup();
     }
   });
+  document.querySelectorAll('input[name="mobilePreviewQuality"]').forEach(radio => {
+    radio.addEventListener('change', () => {
+      if (!radio.checked) return;
+      setPreviewQuality(radio.value, { schedule: true });
+    });
+  });
   document.addEventListener('instaframe:languagechange', refreshPreviewQualityTranslation);
 }
 
@@ -7787,6 +8719,9 @@ function _applyQualitySelection(q, popup, label) {
     const selected = o.dataset.q === q;
     o.classList.toggle('active', selected);
     o.setAttribute('aria-checked', String(selected));
+  });
+  document.querySelectorAll('input[name="mobilePreviewQuality"]').forEach(radio => {
+    radio.checked = radio.value === q;
   });
   const translatedValue = t(QUALITY_I18N_KEYS[q] || QUALITY_I18N_KEYS.auto);
   if (label) label.textContent = translatedValue;
@@ -7957,7 +8892,12 @@ function setupCustomizePanel() {
   const scroll = document.getElementById('sidebarScroll');
   if (!btn || !panel || !scroll) return;
 
-  const setOpen = open => {
+  const setOpen = (open, { focus = true } = {}) => {
+    if (_usesMobileLayout()) {
+      if (open) _openMobileSheet('more', { focus });
+      else if (_mobileOpenSheet === 'more') _closeMobileSheet({ restoreFocus: focus });
+      return;
+    }
     panel.classList.toggle('panel-open', open);
     scroll.classList.toggle('panel-open', open);
     btn.classList.toggle('active', open);
@@ -7966,8 +8906,12 @@ function setupCustomizePanel() {
     panel.setAttribute('aria-hidden', String(!open));
     scroll.inert = open;
     scroll.setAttribute('aria-hidden', String(open));
-    if (open) panel.querySelector('input, button, select, a')?.focus();
+    if (open && focus) {
+      [...panel.querySelectorAll('input, button, select, a')]
+        .find(el => !el.disabled && el.getClientRects().length > 0)?.focus();
+    }
   };
+  _setDesktopCustomizeOpen = setOpen;
 
   // Toggle panel visibility — class-based so CSS transitions run
   btn.addEventListener('click', () => {
@@ -7977,8 +8921,12 @@ function setupCustomizePanel() {
   panel.addEventListener('keydown', event => {
     if (event.key !== 'Escape') return;
     event.preventDefault();
-    setOpen(false);
-    btn.focus();
+    if (_usesMobileLayout()) {
+      _closeMobileSheet({ restoreFocus: true });
+    } else {
+      setOpen(false);
+      btn.focus();
+    }
   });
 
   const prefs = loadPrefs();
@@ -8062,209 +9010,540 @@ function setupCustomizePanel() {
 
 }
 
-// ─── Mobile Tab Bar ───────────────────────────────────────────────────────────
-function _syncMobileTabPanels(tabBar, tab, mobile) {
-  if (!tabBar) return;
-  tabBar.querySelectorAll('.tab-btn').forEach(btn => {
-    const panel = document.getElementById(btn.getAttribute('aria-controls'));
-    if (!panel) return;
-    const selected = btn.dataset.tab === tab;
-    panel.hidden = mobile && !selected;
-    panel.inert = mobile && !selected;
-    if (mobile) {
-      panel.setAttribute('role', 'tabpanel');
-      panel.setAttribute('aria-labelledby', btn.id);
-      panel.setAttribute('aria-hidden', String(!selected));
-    } else {
-      panel.removeAttribute('role');
-      panel.removeAttribute('aria-labelledby');
-      panel.removeAttribute('aria-hidden');
+// ─── Mobile Editor (pinned preview, tool dock, filmstrip, sheets) ─────────────
+function _syncMobileVideoExportVisibility() {
+  const group = document.getElementById('exportVideoGroup');
+  const toggle = document.getElementById('mobileVideoExportToggle');
+  if (!group || !toggle) return;
+  const hasVideo = state.items.some(item => item.isVideo);
+  const expanded = _mobileVideoExportManual === null ? hasVideo : _mobileVideoExportManual;
+  group.classList.toggle('is-expanded', expanded);
+  toggle.setAttribute('aria-expanded', String(expanded));
+}
+
+function _releaseMobileFilmstripResources() {
+  const track = document.getElementById('mobileFilmstripTrack');
+  if (!track) return;
+  track.querySelectorAll('canvas').forEach(canvas => {
+    canvas.width = 0;
+    canvas.height = 0;
+  });
+  track.innerHTML = '';
+}
+
+function _refreshMobileFilmstripThumb(item) {
+  if (!item) return;
+  const btn = document.getElementById(`filmstrip-item-${item.id}`);
+  if (!btn) return;
+  btn.classList.toggle('has-error', item.status === 'error');
+  const card = document.getElementById(`item-${item.id}`);
+  const src = card?.querySelector('canvas.thumb-framed')
+    || card?.querySelector('canvas.thumb-source')
+    || card?.querySelector('img.thumb-orig');
+  const thumbCanvas = btn.querySelector('canvas');
+  if (!thumbCanvas || !src) return;
+  const srcW = src.naturalWidth || src.width || 0;
+  const srcH = src.naturalHeight || src.height || 0;
+  if (!(srcW > 0 && srcH > 0)) return;
+  const size = 88;
+  if (thumbCanvas.width !== size || thumbCanvas.height !== size) {
+    thumbCanvas.width = size;
+    thumbCanvas.height = size;
+  }
+  const ctx = thumbCanvas.getContext('2d');
+  if (!ctx) return;
+  const scale = Math.max(size / srcW, size / srcH);
+  const drawW = srcW * scale;
+  const drawH = srcH * scale;
+  const drawX = (size - drawW) / 2;
+  const drawY = (size - drawH) / 2;
+  try {
+    ctx.clearRect(0, 0, size, size);
+    ctx.drawImage(src, drawX, drawY, drawW, drawH);
+  } catch (_) { /* source may not be ready yet */ }
+}
+
+function _syncMobileFilmstripSelection() {
+  const track = document.getElementById('mobileFilmstripTrack');
+  if (!track) return;
+  const selectedId = state.selectedItemId ?? state.items[0]?.id ?? null;
+  let activeBtn = null;
+  track.querySelectorAll('.mobile-filmstrip-thumb').forEach(btn => {
+    const active = Number(btn.dataset.itemId) === selectedId;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+    if (active) activeBtn = btn;
+  });
+  if (activeBtn && _usesMobileLayout()) {
+    activeBtn.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+  }
+}
+
+function _syncMobileFilmstrip() {
+  const strip = document.getElementById('mobileFilmstrip');
+  const track = document.getElementById('mobileFilmstripTrack');
+  if (!strip || !track) return;
+  const show = _usesMobileLayout() && state.items.length > 1;
+  strip.hidden = !show;
+  const itemIds = new Set(state.items.map(item => String(item.id)));
+  [...track.children].forEach(child => {
+    if (!itemIds.has(child.dataset.itemId)) {
+      child.querySelectorAll('canvas').forEach(canvas => { canvas.width = 0; canvas.height = 0; });
+      child.remove();
     }
+  });
+  if (!state.items.length) return;
+  const selectedId = state.selectedItemId ?? state.items[0]?.id ?? null;
+  state.items.forEach(item => {
+    let btn = document.getElementById(`filmstrip-item-${item.id}`);
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mobile-filmstrip-thumb';
+      btn.id = `filmstrip-item-${item.id}`;
+      btn.dataset.itemId = String(item.id);
+      const thumbCanvas = document.createElement('canvas');
+      thumbCanvas.width = 88;
+      thumbCanvas.height = 88;
+      btn.appendChild(thumbCanvas);
+      if (item.isVideo) {
+        const badge = document.createElement('span');
+        badge.className = 'mobile-filmstrip-badge';
+        badge.setAttribute('aria-hidden', 'true');
+        badge.textContent = '▶';
+        btn.appendChild(badge);
+      }
+      btn.addEventListener('click', () => {
+        if (item.status === 'error') {
+          selectItem(item.id, { switchMobileTab: false });
+          _openMobileSheet('photos');
+        } else {
+          selectItem(item.id, { switchMobileTab: false });
+        }
+      });
+      track.appendChild(btn);
+    }
+    btn.setAttribute('aria-label', tf('selectPreview', { name: item.file.name }));
+    btn.classList.toggle('active', item.id === selectedId);
+    btn.classList.toggle('has-error', item.status === 'error');
+    btn.setAttribute('aria-pressed', String(item.id === selectedId));
+    _refreshMobileFilmstripThumb(item);
   });
 }
 
-function _setMobileTabState(tabBar, tab) {
-  if (!tabBar) return;
-  document.body.setAttribute('data-mobile-tab', tab);
-  tabBar.querySelectorAll('.tab-btn').forEach(btn => {
-    const selected = btn.dataset.tab === tab;
+function _syncExifDrawerLocation() {
+  const drawer = document.getElementById('previewExifDrawer');
+  const desktopWrap = document.getElementById('previewExifWrap');
+  const mobileSlot = document.getElementById('mobileExifSection');
+  if (!drawer || !desktopWrap || !mobileSlot) return;
+  const mobile = _usesMobileLayout();
+  if (mobile) {
+    if (drawer.parentElement !== mobileSlot) {
+      mobileSlot.appendChild(drawer);
+    }
+    const content = document.getElementById('previewExifContent');
+    if (content) {
+      content.inert = false;
+      content.setAttribute('aria-hidden', 'false');
+    }
+    updateLiveExifPanel();
+  } else {
+    if (drawer.parentElement !== desktopWrap) {
+      desktopWrap.appendChild(drawer);
+      const desktopOpen = loadPrefs().exifEditorOpen !== false;
+      setLiveExifPanelOpen(desktopOpen);
+    }
+  }
+}
+
+function _setMobileTool(tool, { focus = false } = {}) {
+  const strip = document.getElementById('mobileToolStrip');
+  if (!strip) return;
+  let targetTool = tool || 'film';
+  if (targetTool === 'text' && state.settings.frameBackground === 'none') {
+    targetTool = 'frame';
+  }
+  const buttons = [...strip.querySelectorAll('.mobile-tool-btn')];
+  const matched = buttons.find(btn => btn.dataset.tool === targetTool && !btn.disabled)
+    || buttons.find(btn => !btn.disabled);
+  if (!matched) return;
+  _mobileActiveTool = matched.dataset.tool;
+  document.body.setAttribute('data-mobile-tool', _mobileActiveTool);
+  buttons.forEach(btn => {
+    const selected = btn === matched;
     btn.classList.toggle('active', selected);
     btn.setAttribute('aria-selected', String(selected));
     btn.tabIndex = selected ? 0 : -1;
+    if (selected && focus) btn.focus();
   });
-  _syncMobileTabPanels(tabBar, tab, _usesMobileLayout());
+  const scroll = document.getElementById('sidebarScroll');
+  if (scroll) scroll.scrollTop = 0;
+  if (_mobileActiveTool === 'exif') updateLiveExifPanel();
+  _syncMobileWorkspaceA11y();
 }
 
-function setupMobileTabs() {
-  const tabBar = document.getElementById('mobileTabBar');
-  if (!tabBar) return;
+function _syncMobileWorkspaceA11y() {
+  const mobile = _usesMobileLayout();
+  const hasItems = state.items.length > 0 || _reservedImportItems > 0;
+  const topBar = document.getElementById('mobileTopBar');
+  const toolStrip = document.getElementById('mobileToolStrip');
+  const scroll = document.getElementById('sidebarScroll');
+  const photosPanel = document.getElementById('photosPanel');
+  const customizePanel = document.getElementById('customizePanel');
+  const sidebar = document.querySelector('.sidebar');
+  const mainEl = document.querySelector('.main');
+  const dropZone = document.getElementById('dropZone');
+  const filmstrip = document.getElementById('mobileFilmstrip');
+  const backdrop = document.getElementById('mobileSheetBackdrop');
+
+  if (topBar) topBar.hidden = !mobile;
+  if (toolStrip) toolStrip.hidden = !(mobile && hasItems);
+
+  const sections = [...document.querySelectorAll('#sidebarScroll > .settings-section[data-mobile-tool]')];
+  if (!mobile) {
+    if (backdrop) backdrop.hidden = true;
+    if (sidebar) sidebar.inert = false;
+    if (mainEl) mainEl.inert = false;
+    if (topBar) topBar.inert = false;
+    if (dropZone) { dropZone.hidden = false; dropZone.inert = false; }
+    if (filmstrip) filmstrip.inert = false;
+    if (toolStrip) toolStrip.inert = false;
+    if (photosPanel) {
+      photosPanel.hidden = false;
+      photosPanel.inert = false;
+      photosPanel.removeAttribute('aria-hidden');
+      photosPanel.removeAttribute('role');
+      photosPanel.removeAttribute('aria-labelledby');
+    }
+    const desktopCustomizeOpen = !!customizePanel?.classList.contains('panel-open');
+    if (scroll) {
+      scroll.inert = desktopCustomizeOpen;
+      scroll.setAttribute('aria-hidden', String(desktopCustomizeOpen));
+    }
+    sections.forEach(section => {
+      const isMobileOnly = section.id === 'mobileExifSection';
+      section.hidden = isMobileOnly;
+      section.inert = isMobileOnly;
+      section.removeAttribute('role');
+      section.removeAttribute('aria-labelledby');
+      section.removeAttribute('aria-hidden');
+    });
+    return;
+  }
+
+  const sheet = _mobileOpenSheet;
+  const photosOpen = sheet === 'photos';
+  const moreOpen = sheet === 'more';
+
+  if (backdrop) backdrop.hidden = !sheet;
+  if (mainEl) mainEl.inert = moreOpen;
+  if (sidebar) sidebar.inert = photosOpen;
+  if (topBar) topBar.inert = photosOpen || moreOpen;
+  if (dropZone) {
+    dropZone.hidden = false;
+    dropZone.inert = photosOpen || moreOpen;
+  }
+  if (filmstrip) filmstrip.inert = photosOpen || moreOpen;
+  if (toolStrip) toolStrip.inert = !hasItems || photosOpen || moreOpen;
+  if (scroll) {
+    const scrollInactive = !hasItems || photosOpen || moreOpen;
+    scroll.inert = scrollInactive;
+    scroll.setAttribute('aria-hidden', String(scrollInactive));
+  }
+  if (photosPanel) {
+    photosPanel.hidden = !photosOpen;
+    photosPanel.inert = !photosOpen;
+    photosPanel.setAttribute('aria-hidden', String(!photosOpen));
+  }
+  if (customizePanel) {
+    customizePanel.classList.toggle('panel-open', moreOpen);
+    customizePanel.inert = !moreOpen;
+    customizePanel.setAttribute('aria-hidden', String(!moreOpen));
+  }
+  document.getElementById('mobilePhotosBtn')?.setAttribute('aria-expanded', String(photosOpen));
+  document.getElementById('mobileMoreBtn')?.setAttribute('aria-expanded', String(moreOpen));
+
+  sections.forEach(section => {
+    const tool = section.dataset.mobileTool;
+    const active = hasItems && tool === _mobileActiveTool;
+    const tabBtn = toolStrip?.querySelector(`.mobile-tool-btn[data-tool="${tool}"]`);
+    section.hidden = !active;
+    section.inert = !active;
+    section.setAttribute('role', 'tabpanel');
+    if (tabBtn?.id) section.setAttribute('aria-labelledby', tabBtn.id);
+    section.setAttribute('aria-hidden', String(!active));
+  });
+}
+
+function _openMobileSheet(sheet, { focus = true } = {}) {
+  if (!_usesMobileLayout()) return;
+  if (sheet !== 'photos' && sheet !== 'more') return;
+  _clearCompareHold();
+  closeFontPicker();
+  _mobileOpenSheet = sheet;
+  document.body.setAttribute('data-mobile-sheet', sheet);
+  _syncMobileWorkspaceA11y();
+  if (!focus) return;
+  if (sheet === 'photos') {
+    const target = document.querySelector('.image-card.selected-preview .card-preview, .image-card .card-preview')
+      || document.getElementById('mobileAddBtn')
+      || document.getElementById('mobilePhotosCloseBtn');
+    target?.focus();
+  } else if (sheet === 'more') {
+    const target = document.getElementById('customizePanel')?.querySelector('button, input, select, a');
+    target?.focus();
+  }
+}
+
+function _closeMobileSheet({ restoreFocus = true } = {}) {
+  const closedSheet = _mobileOpenSheet;
+  if (!closedSheet) return;
+  _mobileOpenSheet = null;
+  document.body.removeAttribute('data-mobile-sheet');
+  const customizePanel = document.getElementById('customizePanel');
+  if (customizePanel) customizePanel.classList.remove('panel-open');
+  document.getElementById('customizeBtn')?.classList.remove('active');
+  document.getElementById('customizeBtn')?.setAttribute('aria-expanded', 'false');
+  _syncMobileWorkspaceA11y();
+  if (!restoreFocus || !_usesMobileLayout()) return;
+  if (closedSheet === 'photos') {
+    const btn = document.getElementById('mobilePhotosBtn');
+    if (btn && btn.getClientRects().length) btn.focus();
+    else _getEmptyImportFocusTarget()?.focus();
+  } else if (closedSheet === 'more') {
+    document.getElementById('mobileMoreBtn')?.focus();
+  }
+}
+
+function setupMobileEditor() {
+  const toolStrip = document.getElementById('mobileToolStrip');
+  const backdrop = document.getElementById('mobileSheetBackdrop');
+  const photosBtn = document.getElementById('mobilePhotosBtn');
+  const photosCloseBtn = document.getElementById('mobilePhotosCloseBtn');
+  const moreBtn = document.getElementById('mobileMoreBtn');
+  const moreCloseBtn = document.getElementById('mobileMoreCloseBtn');
+  const mobileAddBtn = document.getElementById('mobileAddBtn');
+  const filmstripAddBtn = document.getElementById('mobileFilmstripAddBtn');
+  const mobileFileInput = document.getElementById('mobileFileInput');
+  const videoExportToggle = document.getElementById('mobileVideoExportToggle');
 
   function isMobile() { return _usesMobileLayout(); }
   let mobileLayoutActive = isMobile();
-  let lastFocusedMobileTab = null;
-  let lastFocusedResizeHandleTab = null;
+  let lastWindowWidth = window.innerWidth;
+  let lastFocusedMobileTool = null;
+  let lastFocusedMobileControlId = null;
   let lastFocusedDesktopElement = null;
 
   document.addEventListener('focusin', event => {
-    if (event.target?.id === 'sidebarResizeHandle') lastFocusedResizeHandleTab = 'settings';
-    else if (event.target?.id === 'mainResizeHandle') lastFocusedResizeHandleTab = 'preview';
-    else if (!isMobile()) lastFocusedResizeHandleTab = null;
-    if (!isMobile() && event.target?.closest?.('.mobile-tab-panel')) {
-      lastFocusedDesktopElement = event.target;
+    const target = event.target;
+    if (!isMobile()) {
+      lastFocusedMobileControlId = null;
+      if (target && target !== document.body && !target.closest?.('.map-modal')) {
+        lastFocusedDesktopElement = target;
+      }
+      return;
+    }
+    if (target?.closest?.('#mobileTopBar, #mobileToolStrip, #mobileFilmstrip')) {
+      lastFocusedMobileControlId = target.id || null;
+    } else {
+      lastFocusedMobileControlId = null;
     }
   });
 
-  function switchTab(tab) {
-    if (!isMobile()) return;
-    _setMobileTabState(tabBar, tab);
-
-    // When switching to preview tab, fire a live preview update
-    if (tab === 'preview') scheduleLivePreview();
-
-    // Update tap-to-import overlay visibility for the new tab
-    updateEmptyTapOverlay();
-  }
-
-  function tabForPanel(panel) {
-    if (!panel?.id) return null;
-    return tabBar.querySelector(`.tab-btn[aria-controls="${panel.id}"]`)?.dataset.tab || null;
-  }
-
-  function desktopFocusTarget(tab) {
-    if (tab === 'settings') return document.getElementById('customizeBtn');
-    if (tab === 'photos') {
-      return document.querySelector('.image-card.selected-preview .card-preview, .image-card .card-preview')
-        || document.getElementById('addMoreBtn');
-    }
-    return state.items.length
-      ? document.getElementById('previewQualityBtn')
-      : document.getElementById('fileInput');
-  }
-
-  tabBar.querySelectorAll('.tab-btn').forEach(btn => {
-    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-    btn.addEventListener('focus', () => { lastFocusedMobileTab = btn.dataset.tab; });
-    btn.addEventListener('keydown', event => {
-      const tabs = [...tabBar.querySelectorAll('.tab-btn')];
-      const index = tabs.indexOf(btn);
-      let nextIndex = null;
-      if (event.key === 'ArrowRight') nextIndex = (index + 1) % tabs.length;
-      if (event.key === 'ArrowLeft') nextIndex = (index - 1 + tabs.length) % tabs.length;
-      if (event.key === 'Home') nextIndex = 0;
-      if (event.key === 'End') nextIndex = tabs.length - 1;
-      if (nextIndex == null) return;
-      event.preventDefault();
-      switchTab(tabs[nextIndex].dataset.tab);
-      tabs[nextIndex].focus();
+  // Tool strip tabs + arrow key navigation
+  if (toolStrip) {
+    const buttons = [...toolStrip.querySelectorAll('.mobile-tool-btn')];
+    buttons.forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        _setMobileTool(btn.dataset.tool);
+        btn.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+      });
+      btn.addEventListener('focus', () => { lastFocusedMobileTool = btn.dataset.tool; });
+      btn.addEventListener('keydown', event => {
+        const enabled = buttons.filter(candidate => !candidate.disabled);
+        const index = enabled.indexOf(btn);
+        if (index === -1) return;
+        let nextIndex = null;
+        if (event.key === 'ArrowRight') nextIndex = (index + 1) % enabled.length;
+        if (event.key === 'ArrowLeft') nextIndex = (index - 1 + enabled.length) % enabled.length;
+        if (event.key === 'Home') nextIndex = 0;
+        if (event.key === 'End') nextIndex = enabled.length - 1;
+        if (nextIndex == null) return;
+        event.preventDefault();
+        _setMobileTool(enabled[nextIndex].dataset.tool, { focus: true });
+        enabled[nextIndex].scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+      });
     });
-  });
-
-  // Default to preview tab on mobile
-  if (isMobile()) {
-    _setMobileTabState(tabBar, 'preview');
-  } else {
-    document.body.removeAttribute('data-mobile-tab');
-    _syncMobileTabPanels(tabBar, '', false);
   }
 
-  // Reset to no tab attribute on desktop
+  // Sheets (Photos & More)
+  photosBtn?.addEventListener('click', () => {
+    if (_mobileOpenSheet === 'photos') _closeMobileSheet({ restoreFocus: true });
+    else _openMobileSheet('photos');
+  });
+  photosCloseBtn?.addEventListener('click', () => _closeMobileSheet({ restoreFocus: true }));
+  moreBtn?.addEventListener('click', () => {
+    if (_mobileOpenSheet === 'more') _closeMobileSheet({ restoreFocus: true });
+    else _openMobileSheet('more');
+  });
+  moreCloseBtn?.addEventListener('click', () => _closeMobileSheet({ restoreFocus: true }));
+  backdrop?.addEventListener('click', () => _closeMobileSheet({ restoreFocus: true }));
+
+  document.addEventListener('keydown', event => {
+    if (event.defaultPrevented || event.key !== 'Escape' || !_mobileOpenSheet) return;
+    if (document.querySelector('.map-modal.open') || event.target?.closest?.('.map-modal')) return;
+    event.preventDefault();
+    _closeMobileSheet({ restoreFocus: true });
+  });
+
+  // File picker shortcuts inside Photos sheet & Filmstrip
+  if (mobileAddBtn && mobileFileInput) {
+    mobileAddBtn.addEventListener('click', () => mobileFileInput.click());
+  }
+  if (filmstripAddBtn && mobileFileInput) {
+    filmstripAddBtn.addEventListener('click', () => mobileFileInput.click());
+  }
+
+  // Video export collapsible group on mobile
+  videoExportToggle?.addEventListener('click', () => {
+    const currentExpanded = videoExportToggle.getAttribute('aria-expanded') === 'true';
+    _mobileVideoExportManual = !currentExpanded;
+    _syncMobileVideoExportVisibility();
+  });
+
+  // Keep preview canvas smoothly fitted when the preview container changes size
+  // (e.g. filmstrip appears/disappears, tool panel changes height, or keyboard opens)
+  const dropZone = document.getElementById('dropZone');
+  if (dropZone && typeof ResizeObserver !== 'undefined') {
+    let refitRaf = 0;
+    const observer = new ResizeObserver(() => {
+      if (refitRaf) return;
+      refitRaf = requestAnimationFrame(() => {
+        refitRaf = 0;
+        _refitLivePreviewCanvas();
+      });
+    });
+    observer.observe(dropZone);
+  }
+
+  // Sync on language change (filmstrip aria-labels)
+  document.addEventListener('instaframe:languagechange', () => {
+    _syncMobileFilmstrip();
+  });
+
+  // Initial sync
+  _syncExifDrawerLocation();
+  if (isMobile()) {
+    _setMobileTool(_mobileActiveTool);
+  } else {
+    document.body.removeAttribute('data-mobile-sheet');
+    _syncMobileWorkspaceA11y();
+  }
+
+  _syncMobileEditorState = () => {
+    _syncExifDrawerLocation();
+    _syncMobileWorkspaceA11y();
+    _syncPreviewControlAvailability();
+  };
+
+  // Responsive transitions between desktop and mobile (and orientation changes)
   window.addEventListener('resize', () => {
     const activeElement = document.activeElement;
-    const hiddenResizeHandleFocused = activeElement?.matches?.('#sidebarResizeHandle, #mainResizeHandle');
     const openModalContainsFocus = [...document.querySelectorAll('.map-modal.open')]
       .some(modal => modal.contains(activeElement));
     const mobileNow = isMobile();
     const layoutChanged = mobileNow !== mobileLayoutActive;
-    const focusedResizeHandleTab = layoutChanged && mobileNow ? lastFocusedResizeHandleTab : null;
-    if (!mobileNow) {
-      const focusedTab = activeElement?.closest?.('.tab-btn')?.dataset.tab
-        || (layoutChanged ? lastFocusedMobileTab : null);
-      document.body.removeAttribute('data-mobile-tab');
-      _syncMobileTabPanels(tabBar, '', false);
-      if (focusedTab && !openModalContainsFocus) desktopFocusTarget(focusedTab)?.focus();
+    const widthChanged = Math.abs(window.innerWidth - lastWindowWidth) > 2;
+    lastWindowWidth = window.innerWidth;
+
+    // On phones, opening the virtual keyboard inside an EXIF/text input shrinks
+    // height only — avoid jarring canvas re-renders or moving focus.
+    const keyboardFocusInInput = mobileNow && !layoutChanged && !widthChanged
+      && _isTypingTarget(activeElement);
+    if (keyboardFocusInInput) {
+      _refitLivePreviewCanvas();
+      return;
     }
-    else {
-      const activePanel = activeElement?.closest?.('.mobile-tab-panel');
-      const focusedPanelTab = tabForPanel(activePanel);
-      const rememberedPanel = lastFocusedDesktopElement?.isConnected
-        ? lastFocusedDesktopElement.closest('.mobile-tab-panel')
-        : null;
-      const rememberedPanelTab = layoutChanged && !openModalContainsFocus
-        ? tabForPanel(rememberedPanel)
-        : null;
-      const restoreRememberedFocus = rememberedPanelTab
-        && !focusedPanelTab
-        && !focusedResizeHandleTab
-        && (!activeElement || activeElement === document.body || !activeElement.isConnected);
-      const currentTab = document.body.getAttribute('data-mobile-tab');
-      const activeTab = focusedPanelTab || focusedResizeHandleTab || rememberedPanelTab || currentTab || 'preview';
-      if (layoutChanged || !currentTab || (focusedPanelTab && focusedPanelTab !== currentTab)) {
-        _setMobileTabState(tabBar, activeTab);
-        if (restoreRememberedFocus && !openModalContainsFocus) {
-          lastFocusedDesktopElement.focus();
-        } else if ((focusedResizeHandleTab || hiddenResizeHandleFocused || (!activePanel && activeElement !== document.body))
-          && !openModalContainsFocus) {
-          tabBar.querySelector(`.tab-btn[data-tab="${activeTab}"]`)?.focus();
+
+    if (layoutChanged) {
+      if (!mobileNow) {
+        const wasMoreOpen = _mobileOpenSheet === 'more';
+        const wasPhotosOpen = _mobileOpenSheet === 'photos';
+        const focusedMobileEl = activeElement?.closest?.('#mobileTopBar, #mobileToolStrip, #mobileFilmstrip');
+        const focusedMobileId = focusedMobileEl ? activeElement.id : lastFocusedMobileControlId;
+        lastFocusedMobileControlId = null;
+        _mobileOpenSheet = null;
+        document.body.removeAttribute('data-mobile-sheet');
+        _syncExifDrawerLocation();
+        if (wasMoreOpen && typeof _setDesktopCustomizeOpen === 'function') {
+          _setDesktopCustomizeOpen(true, { focus: !openModalContainsFocus });
+        } else {
+          document.getElementById('customizePanel')?.classList.remove('panel-open');
         }
+        _syncMobileWorkspaceA11y();
+        if (!openModalContainsFocus && focusedMobileId) {
+          if (focusedMobileId === 'mobileMoreBtn') document.getElementById('customizeBtn')?.focus();
+          else if (focusedMobileId === 'mobilePhotosBtn' || wasPhotosOpen) {
+            (document.querySelector('.image-card.selected-preview .card-preview, .image-card .card-preview')
+              || document.getElementById('addMoreBtn'))?.focus();
+          } else if (focusedMobileId === 'mobileDownloadBtn') document.getElementById('downloadAllBtn')?.focus();
+          else if (focusedMobileId === 'mobileUndoBtn') document.getElementById('undoEditBtn')?.focus();
+          else if (focusedMobileId === 'mobileRedoBtn') document.getElementById('redoEditBtn')?.focus();
+          else if (lastFocusedMobileTool) {
+            document.querySelector(`.settings-section[data-mobile-tool="${lastFocusedMobileTool}"] input, .settings-section[data-mobile-tool="${lastFocusedMobileTool}"] select, .settings-section[data-mobile-tool="${lastFocusedMobileTool}"] button`)?.focus();
+          }
+        }
+      } else {
+        const wasDesktopCustomizeOpen = !!document.getElementById('customizePanel')?.classList.contains('panel-open');
+        const effectiveDesktopTarget = (activeElement && activeElement !== document.body && !openModalContainsFocus)
+          ? activeElement
+          : (!openModalContainsFocus && lastFocusedDesktopElement?.isConnected ? lastFocusedDesktopElement : null);
+        const restoreRememberedDesktopFocus = effectiveDesktopTarget
+          && effectiveDesktopTarget !== activeElement
+          && (!activeElement || activeElement === document.body);
+        const focusedSection = effectiveDesktopTarget?.closest?.('.settings-section[data-mobile-tool]');
+        const focusedInExif = !!effectiveDesktopTarget?.closest?.('#previewExifDrawer');
+        const focusedInPhotos = !!effectiveDesktopTarget?.closest?.('#photosPanel');
+        const focusedDesktopChrome = effectiveDesktopTarget?.matches?.('#sidebarResizeHandle, #mainResizeHandle, #customizeBtn, #undoEditBtn, #redoEditBtn, #previewQualityBtn, #zoomRange, #zoomInBtn, #zoomOutBtn, #zoomLabel, #previewCompareBtn');
+
+        _syncExifDrawerLocation();
+        if (focusedInExif) _setMobileTool('exif');
+        else if (focusedSection?.dataset.mobileTool) _setMobileTool(focusedSection.dataset.mobileTool);
+        else _setMobileTool(_mobileActiveTool);
+
+        if (wasDesktopCustomizeOpen) {
+          _openMobileSheet('more', { focus: !openModalContainsFocus });
+        } else if (focusedInPhotos && state.items.length) {
+          _openMobileSheet('photos', { focus: false });
+        } else {
+          _syncMobileWorkspaceA11y();
+        }
+
+        if (!openModalContainsFocus && focusedDesktopChrome) {
+          if (effectiveDesktopTarget.id === 'customizeBtn') document.getElementById('mobileMoreBtn')?.focus();
+          else if (effectiveDesktopTarget.id === 'undoEditBtn') document.getElementById('mobileUndoBtn')?.focus();
+          else if (effectiveDesktopTarget.id === 'redoEditBtn') document.getElementById('mobileRedoBtn')?.focus();
+          else if (state.items.length) document.querySelector('#mobileToolStrip .mobile-tool-btn.active')?.focus();
+          else _getEmptyImportFocusTarget()?.focus();
+        } else if (restoreRememberedDesktopFocus && effectiveDesktopTarget?.getClientRects().length) {
+          effectiveDesktopTarget.focus();
+        }
+        lastFocusedDesktopElement = null;
       }
+    } else {
+      _syncMobileWorkspaceA11y();
     }
-    if (layoutChanged) lastFocusedResizeHandleTab = null;
+
     mobileLayoutActive = mobileNow;
     updateUI();
     _syncPreviewZoomControl();
-    updateEmptyTapOverlay();
-    const previewPanel = document.getElementById('dropZone');
-    if (state.items.length && previewPanel && !previewPanel.hidden) {
+    _refitLivePreviewCanvas();
+    if (state.items.length) {
       _clearLivePreviewDetail();
       scheduleLivePreview();
     }
   });
-
-  // Mobile "Add Photos" button (in empty hint on Photos tab)
-  const mobileAddBtn = document.getElementById('mobileAddBtn');
-  const fileInput = document.getElementById('fileInput');
-  const mobileFileInput = document.getElementById('mobileFileInput');
-  if (mobileAddBtn && mobileFileInput) {
-    mobileAddBtn.addEventListener('click', () => mobileFileInput.click());
-  }
-
-  // ── Tap-to-import overlay for empty state ──────────────────────────────────
-  // A transparent overlay over the empty preview opens the file picker when
-  // tapped. The Photos tab keeps its visible import button unobstructed.
-
-  // Create overlay element once and reuse
-  const tapOverlay = document.createElement('div');
-  tapOverlay.className = 'mobile-empty-tap-overlay';
-  tapOverlay.style.display = 'none';
-  // Append to main so it covers whichever tab panel is visible
-  const mainEl = document.querySelector('.main');
-  if (mainEl) mainEl.appendChild(tapOverlay);
-
-  if (tapOverlay && fileInput) {
-    tapOverlay.addEventListener('click', (e) => {
-      // Only trigger when no files loaded and on mobile
-      if (!isMobile() || state.items.length > 0) return;
-      // Prevent double-trigger if a child button was the target
-      if (e.target !== tapOverlay) return;
-      fileInput.click();
-    });
-  }
-
-  function updateEmptyTapOverlay() {
-    if (!tapOverlay) return;
-    const empty   = state.items.length === 0;
-    const mobile  = isMobile();
-    const tab     = document.body.getAttribute('data-mobile-tab');
-    const active  = empty && mobile && tab === 'preview';
-    tapOverlay.style.display = active ? 'block' : 'none';
-  }
-
-  // Re-evaluate overlay whenever items change (hooked via updateUI calls)
-  // Expose via module-level variable so updateUI() can call it after state changes
-  _updateMobileEmptyOverlay = updateEmptyTapOverlay;
-
-  // Initial evaluation
-  updateEmptyTapOverlay();
 }
 
 // ─── Accent Color ─────────────────────────────────────────────────────────────
@@ -8420,8 +9699,9 @@ function _releasePageResources(event) {
   // applyLiveExifEdit schedules a preview render, which is cancelled below so
   // released Canvas and Blob resources cannot be recreated while suspended.
   _flushLiveExifEdit();
-  clearTimeout(_livePreviewTimer);
-  _livePreviewTimer = null;
+  _cancelScheduledLivePreview();
+  _activeSliderDrags = 0;
+  _interactiveDragInFlight = false;
   _renderSeq += 1;
   const activeExportController = _activeExportController;
   _activeExportController = null;
@@ -8468,6 +9748,10 @@ function _releasePageResources(event) {
   _transientPreviewImages.clear();
   for (const entry of _imgCache.values()) _releaseDecodedImageSource(entry.img, entry.objUrl);
   _imgCache.clear();
+  _clearCompareHold();
+  _clearCompareCache();
+  _releaseMobileFilmstripResources();
+  _stopSpatialWiggle({ release: true });
   for (const canvas of _frameCache.values()) { canvas.width = 0; canvas.height = 0; }
   _frameCache.clear();
   if (typeof FilmLook !== 'undefined') FilmLook.releaseResources();
@@ -8549,27 +9833,36 @@ document.addEventListener('DOMContentLoaded', () => {
   setupShareAppModal();
   setupPreviewQuality();
   setupHistoryControls();
+  setupCompareControls();
   setupKeyboardShortcuts();
-  setupMobileTabs();
-  // On phones the editor would cover the photo, so it starts collapsed. On
-  // larger screens it reopens the way the user last left it.
-  if (_usesMobileLayout() || loadPrefs().exifEditorOpen === false) setLiveExifPanelOpen(false);
+  setupMobileEditor();
+  // On larger screens the EXIF drawer reopens the way the user last left it.
+  if (!_usesMobileLayout() && loadPrefs().exifEditorOpen === false) setLiveExifPanelOpen(false);
   document.addEventListener('input', event => {
     if (event.target?.matches?.('.sidebar input[type="range"], #cardSizeRange')) _syncRangeFill(event.target);
   });
-  document.getElementById('langToggleBtn')?.addEventListener('click', () => {
+  const toggleLanguage = () => {
     setLang(currentLang === 'en' ? 'ja' : 'en');
     rerenderCards();
     _refreshShareLinks();
+  };
+  document.getElementById('langToggleBtn')?.addEventListener('click', toggleLanguage);
+  document.getElementById('mobileLangBtn')?.addEventListener('click', toggleLanguage);
+  document.getElementById('mobileMoreLangBtn')?.addEventListener('click', toggleLanguage);
+  document.getElementById('mobileMoreShareBtn')?.addEventListener('click', openShareAppModal);
+  document.getElementById('mobileMoreClearBtn')?.addEventListener('click', async () => {
+    const cleared = await clearAllItems();
+    if (cleared) _closeMobileSheet({ restoreFocus: false });
   });
   updateUI();
   updatePreviewViewModifiedState();
   _refreshShareLinks();
 
   document.getElementById('downloadAllBtn').addEventListener('click', downloadAll);
-  document.getElementById('cancelExportBtn')?.addEventListener('click', () => {
-    _activeExportController?.abort();
-  });
+  document.getElementById('mobileDownloadBtn')?.addEventListener('click', downloadAll);
+  const cancelExport = () => { _activeExportController?.abort(); };
+  document.getElementById('cancelExportBtn')?.addEventListener('click', cancelExport);
+  document.getElementById('mobileCancelExportBtn')?.addEventListener('click', cancelExport);
   document.getElementById('clearAllBtn')?.addEventListener('click', () => clearAllItems());
 
   // Hide image section by default
